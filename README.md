@@ -72,7 +72,13 @@ See [BUILD.md](BUILD.md).
 
 ## License and credits
 
-The JWasm assembler sources in `jwasm/` are under the Sybase Open Watcom Public License 1.0
-(see `jwasm/License.html`). The lettering on the board uses the Hershey fonts (see `src/kitfont.h`).
+MIT, see [LICENSE](LICENSE), for everything in this repository except:
+
+- `jwasm/`: the JWasm assembler, unchanged, under the
+  [Sybase Open Watcom Public License 1.0](jwasm/License.html). It is also built into
+  the program. By using, changing or sharing it you accept that license; if you do
+  not accept it, do not use it.
+- `src/kitfont.h`: the Hershey fonts, free for any use as long as the notes at the
+  top of the file stay.
 
 This is a students' project. It is not made or supported by the maker of the MDA-8086 kit.
