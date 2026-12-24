@@ -8,6 +8,7 @@
 #include "kitcore.h"
 #include "kitsim.h"
 #include "kithint.h"
+#include "kitcheck.h"
 #include "kitui.h"
 
 /* ------------------------------------------------------------------ texts */
@@ -16,8 +17,8 @@ const char KITUI_HELP[] =
 "1. Write a program, or start from the Templates menu:\n"
 "     Template 1 - short form: everything in .CODE, tables read with CS:\n"
 "     Template 2 - book style: tables in .DATA, MOV AX,@DATA / MOV DS,AX\n"
-"   The Examples menu has ready programs for the dot matrix and the\n"
-"   7-segment display. File > Open opens your own .ASM files.\n"
+"   The Examples menu has ready programs for every part of the kit.\n"
+"   File > Open opens your own .ASM files.\n"
 "   Kit programs start at address 1000H: put ORG 1000H before the first\n"
 "   instruction. The kit has no DOS, so INT 21H does not work there;\n"
 "   programs talk to the hardware with OUT and usually loop forever.\n\n"
@@ -26,8 +27,8 @@ const char KITUI_HELP[] =
 "   The machine code is shown too (useful for keypad entry and lab reports),\n"
 "   and NAME.ABS is saved next to your NAME.ASM.\n"
 "   Kit check: the program also runs for a few seconds on a built-in model of\n"
-"   the kit. The output shows what the dot matrix / 7-segment would show and\n"
-"   warns about ports that are not on the kit, a missing 8255 setup, INT 21H.\n\n"
+"   the kit. The output says what the displays would show and warns about\n"
+"   ports that are not on the kit, a missing 8255 setup, INT 21H.\n\n"
 "3. Run on Kit (F5): assembles, finds the kit, sends the program (L command)\n"
 "   and starts it at 0000:1000 (G command).\n"
 "   On the kit: SELECT MODE switch = PC. If the kit does not answer,\n"
@@ -37,14 +38,10 @@ const char KITUI_HELP[] =
 "      D 0000:1000 40      (show memory)\n"
 "      R                   (show registers)\n"
 "      G 0000:1000         (start a program)\n\n"
-"5. Simulator (right side, without the kit): Run (F6) runs the program on a\n"
-"   model of the kit and shows the dot matrix, 7-segment, LEDs, LCD, registers\n"
-"   and 8255 ports live. Step (F8) runs one instruction and marks the next line\n"
-"   in the editor. Pause (F9) stops, Reset starts again from 1000H.\n"
-"   Speed 1x = the real kit; slow motion shows how the columns are scanned.\n"
-"   Simulator > Separate window puts it in its own window, like emu8086\n"
-"   (on small screens this happens by itself); closing that window brings it\n"
-"   back. Simulator > Show simulator panel hides or shows it.\n\n"
+"5. Virtual kit (right side): the lab's whole board on the screen. Run (F6) puts\n"
+"   the program into its RAM and starts it, Step (F8) runs one instruction and\n"
+"   marks the next line, Pause (F9) stops. Keys, switches and jumpers work with\n"
+"   the mouse. More: Help > The virtual kit.\n\n"
 "Kit > Send .ABS file sends a ready .ABS file (e.g. the lab's sample programs).";
 
 #ifdef _WIN32
@@ -85,17 +82,46 @@ const char KITUI_CONN[] =
 "(useful when something goes wrong with the kit).";
 #endif
 
+const char KITUI_VKIT[] =
+"THE VIRTUAL KIT\n\n"
+"The board on the right is the lab's MDA-8086 on the screen: a complete 8086, 64 KB of\n"
+"RAM, the monitor, LCD, keypad, all displays, D/A and A/D converter, timer, interrupts,\n"
+"stepping motor, speaker and the serial port.\n\n"
+"With the mouse: keys, RESET, MON, GATE1, GATE2, IR2, all switches, the jumper caps on\n"
+"P2, P6, P8 and the switches DIP2. Turn VR1 (LCD contrast), VR2 (voltage) and the\n"
+"temperature at TH1 by dragging or with the mouse wheel. The line below the board says\n"
+"what the part under the mouse does.\n\n"
+"With the PC's keyboard (click the board first):\n"
+"   0-9  A-F  +  -  :      Enter = +      Backspace = -      M = MON\n"
+"   Q = AD     W = DA     G = GO     S = STP     R = REG\n\n"
+"A program from the editor: F6 (run), F8 (one instruction), F9 (pause).\n\n"
+"A program by hand, as with the kit's keypad (KIT mode):\n"
+"   SELECT MODE = KIT, RESET,  AD 0000:1000  DA  B0 + 80 + E6 + 1F + ...\n"
+"   then  AD 0000:1000  GO  (or STP: one instruction, REG: the registers)\n\n"
+"A program over the serial cable, exactly as in the lab (PC mode):\n"
+"   Port = Virtual kit (or click the RS-232C socket: the cable is plugged in), then F5.\n"
+"   RESET or MON on the board stops it. The Kit command box (R, D 0000:1000 40, ...)\n"
+"   talks to the virtual kit too.\n\n"
+"Speed below 1x is slow motion for your program. The Simulator menu has the separate\n"
+"window, the big displays and the speaker's sound.\n\n"
+"The program stops with a message when it does something that would crash the real kit\n"
+"(no 8086 instruction, past its end, INT 21H). Power off and on clears the RAM.";
+
 const char KITUI_ABOUT[] =
 APP_NAME " " APP_VERSION "\n\n"
-"Write, assemble and run programs on the Midas MDA-8086 trainer kit.\n"
+"Write, assemble and run programs on the Midas MDA-8086 trainer kit,\n"
+"or on its virtual copy on the screen.\n"
 "Windows: XP, 7, 8, 10, 11 (32 and 64 bit).\n"
 "Linux: 64 and 32 bit PCs (Intel or AMD) with GTK 3.\n\n"
 "Built-in assembler: JWasm (MASM compatible), Sybase Open Watcom\n"
 "Public License 1.0 - source included with this program.\n"
 "Its output for kit programs matches the lab's TASM + LINK + MEXE2ABS.\n\n"
-"The kit check after Assemble and the Simulator panel run the program\n"
-"on a built-in 8086 model of the kit (dot matrix, 7-segment, LEDs, LCD),\n"
-"without the kit.";
+"The virtual kit is this project's own work, made from the kit's manual;\n"
+"its monitor program was written for it and follows the manual. It is not\n"
+"a product of the maker of the kit.\n\n"
+"Lettering on the board: Hershey fonts, originally created by Dr. A. V.\n"
+"Hershey at the U. S. National Bureau of Standards; font data format by\n"
+"James Hurt, Cognition, Inc., 900 Technology Park Drive, Billerica, MA.";
 
 /* ------------------------------------------------------------------ helpers */
 const char *kitui_file_part(const char *path)
@@ -237,6 +263,10 @@ char *kitui_assemble(const char *src, const char *shown, const char *source, con
         kit_simulate(r.code, r.len, KIT_ORG, quiet ? 4.0 : 12.0, &rep);
         text = kit_sim_text(&rep, !quiet);
         if (text) { lines(out, KO_CHECK, text); free(text); }
+        if (!quiet) {                       /* LCD, LEDs, speaker ... on the virtual kit */
+            text = kit_device_text(r.code, r.len, KIT_ORG, 12.0);
+            if (text) { lines(out, KO_CHECK, text); free(text); }
+        }
     }
     if (prog) {                     /* hand the bytes and the line map to the simulator */
         prog->code = r.code; prog->len = r.len; prog->lines = r.lines;
@@ -244,108 +274,6 @@ char *kitui_assemble(const char *src, const char *shown, const char *source, con
     }
     kit_asm_free(&r);
     return abs;
-}
-
-/* ------------------------------------------------------------------ simulator panel */
-void kitui_free_program(KitUiProgram *p)
-{
-    free(p->code);
-    free(p->lines);
-    p->code = NULL; p->lines = NULL; p->len = 0;
-}
-
-void kitsim_unload(KitSimCtl *s)
-{
-    km_free(s->m);
-    s->m = NULL;
-    kitui_free_program(&s->prog);
-    free(s->source);
-    s->source = NULL;
-    s->panel.have = 0;
-    s->panel.running = 0;
-    s->panel.line = 0;
-    s->panel.line_text[0] = 0;
-    memset(&s->panel.v, 0, sizeof s->panel.v);
-    s->panel.v.stop = -1;
-    s->panel.v.lcd_on = 1;
-    memset(s->panel.v.lcd, ' ', sizeof s->panel.v.lcd);
-    s->panel.v.lcd[0][16] = s->panel.v.lcd[1][16] = 0;
-}
-
-void kitsim_load(KitSimCtl *s, KitUiProgram *prog, const char *source)
-{
-    size_t n = source ? strlen(source) : 0;
-    double speed = s->panel.speed > 0 ? s->panel.speed : 1.0;
-    kitsim_unload(s);
-    s->prog = *prog;
-    prog->code = NULL; prog->lines = NULL; prog->len = 0;
-    s->source = (char *)malloc(n + 1);
-    if (s->source) { if (n) memcpy(s->source, source, n); s->source[n] = 0; }
-    s->m = km_new(s->prog.code, s->prog.len, KIT_ORG);
-    s->panel.have = s->m != NULL;
-    s->panel.speed = speed;
-    kitsim_update(s);
-}
-
-int kitsim_same_source(const KitSimCtl *s, const char *source)
-{
-    return s->m && s->source && source && strcmp(s->source, source) == 0;
-}
-
-void kitsim_tick(KitSimCtl *s, double real_seconds)
-{
-    double cyc;
-    if (!s->m || !s->panel.running) return;
-    if (real_seconds > 0.2) real_seconds = 0.2;          /* after a pause of the window */
-    cyc = real_seconds * s->panel.speed * SIM_CLOCK;
-    if (cyc < 1) cyc = 1;
-    if (km_run(s->m, (unsigned long long)cyc) >= 0) s->panel.running = 0;
-}
-
-void kitsim_step(KitSimCtl *s)
-{
-    if (!s->m) return;
-    s->panel.running = 0;
-    km_step(s->m);
-}
-
-void kitsim_reset(KitSimCtl *s)
-{
-    if (!s->m) return;
-    s->panel.running = 0;
-    km_reset(s->m);
-}
-
-/* source line n (1-based) of text, tabs as spaces, without the comment's end spaces */
-static void source_line(const char *text, int n, char *out, int size)
-{
-    const char *p = text;
-    int line = 1, k = 0, col = 0;
-    out[0] = 0;
-    if (!text || n < 1) return;
-    while (*p && line < n) { if (*p == '\n') line++; p++; }
-    while (*p == ' ' || *p == '\t') p++;              /* no indent */
-    for (; *p && *p != '\n' && *p != '\r' && k < size - 1; p++) {
-        if (*p == '\t') { do { out[k++] = ' '; col++; } while ((col & 7) && k < size - 1); }
-        else { out[k++] = *p; col++; }
-    }
-    while (k > 0 && out[k - 1] == ' ') k--;
-    out[k] = 0;
-}
-
-void kitsim_update(KitSimCtl *s)
-{
-    KitPanel *p = &s->panel;
-    unsigned ip;
-    if (!s->m) return;
-    km_view(s->m, &p->v);
-    p->line = 0;
-    p->line_text[0] = 0;
-    ip = (unsigned)p->v.cs * 16 + p->v.ip;
-    if (s->prog.lines && ip >= KIT_ORG && ip < KIT_ORG + (unsigned)s->prog.len) {
-        p->line = s->prog.lines[ip - KIT_ORG];
-        if (p->line) source_line(s->source, p->line, p->line_text, sizeof p->line_text);
-    }
 }
 
 /* ------------------------------------------------------------------ error lines */

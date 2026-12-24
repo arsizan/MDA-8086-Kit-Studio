@@ -124,6 +124,14 @@ static const char *hint_for(int code, const char *msg, const Insn *in)
     case 2209:
         if (in_list(in->mnem, not86))
             return "This instruction does not exist on the 8086 (it came with the 80186/386).";
+        {   /* "Syntax error: ECHO": a word of the assembler used as a name */
+            static const char *const words[] = { "ECHO", "NAME", "TITLE", "SUBTITLE", "PAGE", "EVEN", "ALIGN", "LENGTH",
+                                                 "SIZE", "TYPE", "WIDTH", "MASK", "HIGH", "LOW", "THIS", "GROUP", "RECORD",
+                                                 "UNION", "REPEAT", "WHILE", "FOR", "LABEL", "COMMON", NULL };
+            const char *w = strrchr(msg, ' ');
+            if (w && in_list(w + 1, words))
+                return "This word belongs to the assembler: give your label another name, e.g. ECHO1.";
+        }
         return NULL;
     case 2049:
         if (!strcmp(in->mnem, "MOV") && in->nops == 2) {
@@ -171,7 +179,6 @@ static const char *hint_for(int code, const char *msg, const Insn *in)
         return "LOOP and conditional jumps reach only about 127 bytes on the 8086: make the loop "
                "shorter (e.g. move a long part into a CALL subroutine).";
     }
-    (void)msg;
     return NULL;
 }
 

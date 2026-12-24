@@ -17,9 +17,10 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include "kitport.h"
+#include "kitvport.h"
 
 struct KitPort {
-    int  fd;
+    int  fd;                    /* -1 = the virtual kit */
     char name[KP_NAMELEN];
 };
 
@@ -97,7 +98,13 @@ KitPort *kp_open(const char *name, char *err, int errsize)
 {
     struct termios t;
     KitPort *p;
-    int bits, fd = open(name, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    int bits, fd;
+    if (strcmp(name, KP_VIRTUAL) == 0) {
+        p = vport_open() ? (KitPort *)calloc(1, sizeof *p) : NULL;
+        if (p) { p->fd = -1; snprintf(p->name, sizeof p->name, "%s", name); }
+        return p;
+    }
+    fd = open(name, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         int e = errno;
         if (err) {
@@ -156,9 +163,12 @@ KitPort *kp_open(const char *name, char *err, int errsize)
 void kp_close(KitPort *p)
 {
     if (!p) return;
-    ioctl(p->fd, TIOCNXCL);
-    flock(p->fd, LOCK_UN);
-    close(p->fd);
+    if (p->fd < 0) vport_close();
+    else {
+        ioctl(p->fd, TIOCNXCL);
+        flock(p->fd, LOCK_UN);
+        close(p->fd);
+    }
     free(p);
 }
 
@@ -169,6 +179,7 @@ int kp_write(KitPort *p, const char *buf, int n)
 {
     int done = 0;
     unsigned t0 = kp_ms();
+    if (p->fd < 0) return vport_write(buf, n);
     while (done < n) {
         ssize_t w = write(p->fd, buf + done, n - done);
         if (w < 0) {
@@ -186,7 +197,9 @@ int kp_write(KitPort *p, const char *buf, int n)
 
 int kp_read(KitPort *p, char *buf, int max)
 {
-    ssize_t r = read(p->fd, buf, max);
+    ssize_t r;
+    if (p->fd < 0) return vport_read(buf, max);
+    r = read(p->fd, buf, max);
     if (r > 0) return (int)r;
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     return -1;                              /* 0 = hang-up (adapter unplugged) or an error */
@@ -195,7 +208,7 @@ int kp_read(KitPort *p, char *buf, int max)
 void kp_flush_input(KitPort *p)
 {
     char b[256];
-    tcflush(p->fd, TCIFLUSH);
+    if (p->fd >= 0) tcflush(p->fd, TCIFLUSH);
     while (kp_read(p, b, sizeof b) > 0) {}
 }
 

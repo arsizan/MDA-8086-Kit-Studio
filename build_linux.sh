@@ -11,7 +11,7 @@
 #        package: I386_GLIBCONFIG_DIR=<folder with glibconfig.h> sh build_linux.sh
 set -e
 cd "$(dirname "$0")"
-MODULES="kitasm kitcore kitport_posix kitsim kithint kitui kitbuiltin kitview main_gtk"
+MODULES="kitasm kitcore kitport_posix kitvport kitsim kitcheck kithint kitui kitbuiltin kitcpu kitvm kitrom kitgfx kitboard kitview kitpanel kitsound main_gtk"
 GTKVER="-DGDK_VERSION_MIN_REQUIRED=GDK_VERSION_3_10 -DGDK_VERSION_MAX_ALLOWED=GDK_VERSION_3_10"
 GTKVER="$GTKVER -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_40 -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_40"
 JWFLAGS="-O2 -w -D__UNIX__ -DNDEBUG -Dexit=jw_exit -Ijwasm/H"
@@ -35,7 +35,7 @@ build() {
 }
 
 if [ "$1" = native ]; then
-  build kitstudio "${CC:-gcc}" "" "$(pkg-config --libs gtk+-3.0) -lpthread -lm" "$GTK_CFLAGS"
+  build kitstudio "${CC:-gcc}" "" "$(pkg-config --libs gtk+-3.0) -lpthread -ldl -lm" "$GTK_CFLAGS"
   exit 0
 fi
 
@@ -48,7 +48,7 @@ libpaths() { for l in $LIBS; do printf '%s ' "$1/lib$l.so.0"; done; printf '%s '
 
 # 64-bit PCs
 build kitstudio-x86_64 "$ZIG cc -target x86_64-linux-gnu.2.17" "-mcpu=x86_64 -fno-sanitize=undefined" \
-      "$(libpaths /usr/lib/x86_64-linux-gnu) -lpthread -lm -Wl,--allow-shlib-undefined -s" "$GTK_NOSYS"
+      "$(libpaths /usr/lib/x86_64-linux-gnu) -lpthread -ldl -lm -Wl,--allow-shlib-undefined -s" "$GTK_NOSYS"
 
 # 32-bit PCs
 I386=${I386_GLIBCONFIG_DIR:-/usr/lib/i386-linux-gnu/glib-2.0/include}
@@ -57,4 +57,4 @@ if [ ! -f "$I386/glibconfig.h" ]; then
 fi
 GTK_I386=$(echo "$GTK_NOSYS" | sed "s#-I/usr/lib/x86_64-linux-gnu/glib-2.0/include#-I$I386#")
 build kitstudio-i386 "$ZIG cc -target x86-linux-gnu.2.17" "-mcpu=i686 -fno-sanitize=undefined" \
-      "$(libpaths /usr/lib/i386-linux-gnu) -lpthread -lm -Wl,--allow-shlib-undefined -s" "$GTK_I386"
+      "$(libpaths /usr/lib/i386-linux-gnu) -lpthread -ldl -lm -Wl,--allow-shlib-undefined -s" "$GTK_I386"

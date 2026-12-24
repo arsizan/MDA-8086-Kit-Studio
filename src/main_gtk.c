@@ -1,6 +1,7 @@
 /* MDA-8086 Kit Studio - Linux window (GTK 3)
  * The same program as the Windows one (main.c): editor, Assemble with kit check, Run on Kit,
- * kit command box, built-in examples and templates. Both use kitui.c and kitbuiltin.c.
+ * kit command box, built-in examples and templates, and the virtual kit (the whole board on the
+ * screen). Both use kitui.c, kitpanel.c and kitbuiltin.c.
  * Built for 64 and 32 bit Linux (Intel or AMD); needs GTK 3.10 or newer (2013 and later). */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
@@ -16,6 +17,8 @@
 #include "kitcore.h"
 #include "kitui.h"
 #include "kitbuiltin.h"
+#include "kitvport.h"
+#include "kitsound.h"
 #include "icon_png.h"
 
 enum { JOB_NONE, JOB_RUN, JOB_CMD, JOB_FIND, JOB_PORT };
@@ -25,13 +28,18 @@ enum { JOB_NONE, JOB_RUN, JOB_CMD, JOB_FIND, JOB_PORT };
 static GtkWidget *w_main, *w_edit, *w_out, *w_cmd, *w_port, *w_btnAsm, *w_btnRun, *w_btnStop,
                  *w_btnRefresh, *w_btnSend, *w_sbPos, *w_sbFile, *w_sbKit;
 static GtkTextBuffer *b_edit, *b_out;
-/* Simulator panel (right side) */
-static GtkWidget *w_simBox, *w_simArea, *w_simPause, *w_speed, *w_speedLbl, *w_hpaned, *w_simCheck,
-                 *w_floatCheck, *w_simWin;     /* w_simWin: the simulator in its own window */
+/* the virtual kit (right side) */
+static GtkWidget *w_simBox, *w_simArea, *w_simPause, *w_simBig, *w_speed, *w_speedLbl, *w_hpaned, *w_simCheck,
+                 *w_floatCheck, *w_bigCheck, *w_simWin;     /* w_simWin: the kit in its own window */
 static GtkTextTag *t_simLine;
 static KitSimCtl g_sim;
 static guint g_simTimer;
 static gint64 g_simTick;
+static int g_viewW, g_viewH, g_viewS = 1;      /* size of the picture in real pixels, pixels per unit */
+static int g_sizeW, g_sizeH;                   /* size of the view the last time it changed, and when */
+static gint64 g_sizeAt;
+static unsigned long g_markKey;    /* the editor line that was marked last */
+static int g_autoVirtual;          /* the port "Virtual kit" was chosen because there is no other */
 static int g_simMarked;            /* a line of the editor is marked (yellow) */
 static guint g_simMarkIdle;
 static const double SPEEDS[7] = { 1.0 / 1000, 1.0 / 300, 1.0 / 100, 1.0 / 30, 1.0 / 10, 1.0 / 3, 1.0 };
@@ -70,6 +78,8 @@ static int g_undoBusy;
 static void out_msg(int kind, const char *text);
 static void outf(int kind, const char *fmt, ...);
 static void set_busy_ui(int busy, const char *port);
+static int port_is_virtual(void);
+static void toggle_cable(void);
 
 /* ------------------------------------------------------------------ output pane */
 static const char *kind_color(int kind)
@@ -614,7 +624,7 @@ static char *assemble_ex(int quiet_dump, KitUiProgram *prog)
 
 static char *assemble(int quiet_dump) { return assemble_ex(quiet_dump, NULL); }
 
-/* ------------------------------------------------------------------ simulator panel */
+/* ------------------------------------------------------------------ the virtual kit */
 static void cd_rgb(cairo_t *cr, unsigned c)
 {
     cairo_set_source_rgb(cr, ((c >> 16) & 255) / 255.0, ((c >> 8) & 255) / 255.0, (c & 255) / 255.0);
@@ -691,31 +701,84 @@ static void cd_text(void *ctx, double x, double y, const char *str, double size,
     cairo_show_text(cr, str);
 }
 
+static void cd_image(void *ctx, int x, int y, int w, int h, const unsigned *px)
+{
+    cairo_t *cr = (cairo_t *)ctx;
+    cairo_surface_t *img = cairo_image_surface_create_for_data((unsigned char *)px, CAIRO_FORMAT_RGB24, w, h, w * 4);
+    cairo_set_source_surface(cr, img, x, y);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 0, 0, 0);          /* let go of the picture before it is freed */
+    cairo_surface_destroy(img);
+}
+
+/* bring the kit's picture up to date and have the changed parts painted */
+static void sim_draw(void)
+{
+    KitRect r[72];
+    int n, i, info, sf = gtk_widget_get_scale_factor(w_simArea);
+    int w = gtk_widget_get_allocated_width(w_simArea) * sf, h = gtk_widget_get_allocated_height(w_simArea) * sf;
+    if (w < 2 || h < 2) return;
+    if (w != g_viewW || h != g_viewH || sf != g_viewS) {
+        gint64 now = g_get_monotonic_time();
+        if (w != g_sizeW || h != g_sizeH) { g_sizeW = w; g_sizeH = h; g_sizeAt = now; }
+        if (g_viewW > 0 && now - g_sizeAt < 120000) return;      /* still being resized: a moment later */
+        g_viewW = w; g_viewH = h; g_viewS = sf;
+        kitsim_size(&g_sim, w, h, sf);
+        gtk_widget_queue_draw(w_simArea);
+    }
+    n = kitsim_draw(&g_sim, r, 72, &info);
+    for (i = 0; i < n; i++)
+        gtk_widget_queue_draw_area(w_simArea, r[i].x / sf, r[i].y / sf, r[i].w / sf + 2, r[i].h / sf + 2);
+}
+
 static gboolean on_sim_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 {
     KitDraw kd;
+    KitRect at;
+    const unsigned *px;
     (void)data;
+    if (g_viewW == 0) sim_draw();
+    if (g_viewW == 0) return FALSE;
+    /* 1 : 1, or stretched for a moment while the window is being resized */
+    cairo_scale(cr, (double)gtk_widget_get_allocated_width(w) / g_viewW, (double)gtk_widget_get_allocated_height(w) / g_viewH);
     kd.ctx = cr;
     kd.rect = cd_rect;
     kd.circle = cd_circle;
     kd.poly = cd_poly;
     kd.text = cd_text;
-    kitview_draw(&kd, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w), &g_sim.panel);
+    kd.image = cd_image;
+    px = kitsim_board(&g_sim, &at);
+    if (px) cd_image(cr, at.x, at.y, at.w, at.h, px);
+    {   /* the information only when that part has to be painted */
+        GdkRectangle clip;
+        int need = 1;
+        if (gdk_cairo_get_clip_rectangle(cr, &clip) && px)
+            need = clip.x + clip.width > g_sim.at_info.x && clip.y + clip.height > g_sim.at_info.y;
+        if (need) kitsim_info(&g_sim, &kd);
+    }
     return FALSE;
 }
 
-/* refresh the panel; when the program does not run, mark the next line in the editor */
-static void sim_show(void)
+/* the program stands still at another line than before: mark that line yellow in the editor */
+static void sim_mark_line(void)
 {
+    const KitPanel *p = &g_sim.panel;
+    unsigned long key = (unsigned long)p->line * 64 + (unsigned long)(p->paused * 32 + (p->v.stop >= 0) * 16 + (p->v.ended & 15));
     GtkTextIter a, b;
-    kitsim_update(&g_sim);
-    gtk_widget_queue_draw(w_simArea);
-    gtk_widget_set_sensitive(w_simPause, g_sim.panel.running);
-    gtk_text_buffer_get_bounds(b_edit, &a, &b);
-    gtk_text_buffer_remove_tag(b_edit, t_simLine, &a, &b);
-    g_simMarked = 0;
-    if (!g_sim.panel.running && g_sim.panel.line > 0 && g_sim.panel.line <= gtk_text_buffer_get_line_count(b_edit)) {
-        gtk_text_buffer_get_iter_at_line(b_edit, &a, g_sim.panel.line - 1);
+    char *text;
+    if (p->paused) key ^= (unsigned long)p->v.insns << 16;
+    if (key == g_markKey) return;
+    g_markKey = key;
+    if (g_simMarked) {
+        gtk_text_buffer_get_bounds(b_edit, &a, &b);
+        gtk_text_buffer_remove_tag(b_edit, t_simLine, &a, &b);
+        g_simMarked = 0;
+    }
+    if (p->line <= 0 || p->line > gtk_text_buffer_get_line_count(b_edit)) return;
+    text = editor_text();
+    if (text && kitsim_same_source(&g_sim, text)) {
+        gtk_text_buffer_get_iter_at_line(b_edit, &a, p->line - 1);
         b = a;
         if (!gtk_text_iter_ends_line(&b)) gtk_text_iter_forward_to_line_end(&b);
         gtk_text_iter_forward_char(&b);
@@ -723,14 +786,111 @@ static void sim_show(void)
         g_simMarked = 1;
         gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(w_edit), &a, 0.15, FALSE, 0, 0);
     }
+    g_free(text);
 }
 
-/* the editor's program in the simulator: assembled again only when the text changed */
+static void sim_show(void)
+{
+    static int pause_on = -1;
+    int run = kitview_running(&g_sim.panel);
+    if (run != pause_on) { gtk_widget_set_sensitive(w_simPause, run); pause_on = run; }
+    if (gtk_widget_get_mapped(w_simArea)) sim_draw();
+    sim_mark_line();
+}
+
+/* every 30 ms: the kit lives for the time that has passed */
+static gboolean sim_timer(gpointer data)
+{
+    gint64 now = g_get_monotonic_time();
+    double dt = (double)(now - g_simTick) / 1000000.0;
+    (void)data;
+    g_simTick = now;
+    if (g_closing) { g_simTimer = 0; return FALSE; }
+    if (!gtk_widget_get_mapped(w_simArea) && !vport_in_use()) return TRUE;
+    kitsim_tick(&g_sim, dt);
+    sim_show();
+    return TRUE;
+}
+
+/* ---- mouse and keyboard on the board */
+static void sim_cursor(void)
+{
+    static int hand = -1;
+    int want = kitsim_can_click(&g_sim);
+    GdkWindow *win = gtk_widget_get_window(w_simArea);
+    if (want == hand || !win) return;
+    hand = want;
+    if (want) {
+        GdkCursor *c = gdk_cursor_new_for_display(gtk_widget_get_display(w_simArea), GDK_HAND2);
+        gdk_window_set_cursor(win, c);
+        g_object_unref(c);
+    } else gdk_window_set_cursor(win, NULL);
+}
+
+static gboolean on_sim_button(GtkWidget *w, GdkEventButton *ev, gpointer data)
+{
+    (void)data;
+    if (ev->button != 1) return FALSE;
+    if (ev->type == GDK_BUTTON_RELEASE) { kitsim_mouse_up(&g_sim); sim_show(); return TRUE; }
+    if (ev->type != GDK_BUTTON_PRESS) return TRUE;           /* the second click of a double click came as a press already */
+    gtk_widget_grab_focus(w);
+    if (kitsim_mouse_down(&g_sim, (int)(ev->x * g_viewS), (int)(ev->y * g_viewS))) toggle_cable();
+    sim_show();
+    return TRUE;
+}
+
+static gboolean on_sim_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data)
+{
+    (void)w; (void)data;
+    kitsim_mouse_move(&g_sim, (int)(ev->x * g_viewS), (int)(ev->y * g_viewS));
+    sim_cursor();
+    return FALSE;
+}
+
+static gboolean on_sim_leave(GtkWidget *w, GdkEventCrossing *ev, gpointer data)
+{
+    (void)w; (void)ev; (void)data;
+    kitsim_mouse_move(&g_sim, -1, -1);
+    return FALSE;
+}
+
+static gboolean on_sim_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer data)
+{
+    (void)w; (void)data;
+    if (ev->direction == GDK_SCROLL_UP) kitsim_wheel(&g_sim, (int)(ev->x * g_viewS), (int)(ev->y * g_viewS), 1);
+    if (ev->direction == GDK_SCROLL_DOWN) kitsim_wheel(&g_sim, (int)(ev->x * g_viewS), (int)(ev->y * g_viewS), -1);
+    return TRUE;
+}
+
+static gboolean on_sim_key(GtkWidget *w, GdkEventKey *ev, gpointer data)
+{
+    int c = 0;
+    (void)w; (void)data;
+    if (ev->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK)) return FALSE;
+    if (ev->keyval >= GDK_KEY_KP_0 && ev->keyval <= GDK_KEY_KP_9) c = '0' + (int)(ev->keyval - GDK_KEY_KP_0);
+    else if (ev->keyval == GDK_KEY_KP_Add) c = '+';
+    else if (ev->keyval == GDK_KEY_KP_Subtract) c = '-';
+    else if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) c = 13;
+    else if (ev->keyval == GDK_KEY_BackSpace) c = 8;
+    else if (ev->keyval > 32 && ev->keyval < 127) c = (int)ev->keyval;
+    if (!c) return FALSE;
+    return kitsim_key(&g_sim, c, ev->type == GDK_KEY_PRESS) ? TRUE : FALSE;
+}
+
+static gboolean on_sim_focus(GtkWidget *w, GdkEventFocus *ev, gpointer data)
+{
+    (void)w; (void)data;
+    kitsim_keyboard(&g_sim, ev->in);
+    return FALSE;
+}
+
+/* the editor's program in the kit: assembled again only when the text changed */
 static int sim_prepare(int *fresh)
 {
     char *text = editor_text(), *abs;
     KitUiProgram prog;
     *fresh = 0;
+    if (!g_sim.vm) { g_free(text); return 0; }
     if (text && kitsim_same_source(&g_sim, text)) { g_free(text); return 1; }
     g_free(text);
     memset(&prog, 0, sizeof prog);
@@ -740,36 +900,16 @@ static int sim_prepare(int *fresh)
     text = editor_text();
     kitsim_load(&g_sim, &prog, text ? text : "");
     g_free(text);
-    outf(KO_INFO, "Simulator: program loaded (%d bytes at 0000:1000).", g_sim.prog.len);
+    outf(KO_INFO, "Virtual kit: program loaded (%d bytes at 0000:1000).", g_sim.prog.len);
     *fresh = 1;
     return 1;
-}
-
-static gboolean sim_tick(gpointer data)
-{
-    gint64 now = g_get_monotonic_time();
-    (void)data;
-    if (g_closing) { g_simTimer = 0; return FALSE; }
-    kitsim_tick(&g_sim, (now - g_simTick) / 1000000.0);
-    g_simTick = now;
-    sim_show();
-    if (!g_sim.panel.running) { g_simTimer = 0; return FALSE; }
-    return TRUE;
-}
-
-static void sim_stop_timer(void)
-{
-    if (g_simTimer) { g_source_remove(g_simTimer); g_simTimer = 0; }
 }
 
 static void act_simrun(void)
 {
     int fresh;
     if (!sim_prepare(&fresh)) return;
-    if (g_sim.panel.v.stop >= 0) kitsim_reset(&g_sim);     /* it had stopped: start again */
-    g_sim.panel.running = 1;
-    g_simTick = g_get_monotonic_time();
-    if (!g_simTimer) g_simTimer = g_timeout_add(30, sim_tick, NULL);
+    kitsim_run(&g_sim);
     sim_show();
 }
 
@@ -777,26 +917,18 @@ static void act_simstep(void)
 {
     int fresh;
     if (!sim_prepare(&fresh)) return;
-    sim_stop_timer();
-    g_sim.panel.running = 0;
-    if (!fresh) {                       /* just loaded: first show where it starts */
-        if (g_sim.panel.v.stop >= 0) kitsim_reset(&g_sim);
-        else kitsim_step(&g_sim);
-    }
+    if (!fresh) kitsim_step(&g_sim);    /* just loaded: first show where it starts */
     sim_show();
 }
 
 static void act_simpause(void)
 {
-    if (!g_sim.panel.running) return;
-    g_sim.panel.running = 0;
-    sim_stop_timer();
+    kitsim_pause(&g_sim);
     sim_show();
 }
 
 static void act_simreset(void)
 {
-    sim_stop_timer();
     kitsim_reset(&g_sim);
     sim_show();
 }
@@ -809,9 +941,30 @@ static void on_speed(GtkRange *r, gpointer data)
     if (i < 0) i = 0;
     if (i > 6) i = 6;
     g_sim.panel.speed = SPEEDS[i];
-    kitview_speed_text(SPEEDS[i], buf, sizeof buf);
+    if (i == 6) snprintf(buf, sizeof buf, "1x");
+    else snprintf(buf, sizeof buf, "1/%.0fx", 1.0 / SPEEDS[i]);
     gtk_label_set_text(GTK_LABEL(w_speedLbl), buf);
-    gtk_widget_queue_draw(w_simArea);
+}
+
+/* board <-> all displays in big */
+static void on_sim_big(GtkCheckMenuItem *it, gpointer data)
+{
+    (void)data;
+    g_sim.big = gtk_check_menu_item_get_active(it);
+    gtk_button_set_label(GTK_BUTTON(w_simBig), g_sim.big ? "Board" : "Displays");
+    g_viewW = 0;                        /* lay it out again */
+    sim_show();
+}
+
+static void act_simbig(void)
+{
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(w_bigCheck), !g_sim.big);
+}
+
+static void on_sim_sound(GtkCheckMenuItem *it, gpointer data)
+{
+    (void)data;
+    g_sim.sound = gtk_check_menu_item_get_active(it) ? kitsound_play : NULL;
 }
 
 /* Simulator > Separate window: the panel in its own window (like emu8086), for small screens */
@@ -830,12 +983,15 @@ static void sim_set_float(int on)
     if (on) {
         GdkRectangle wa;
         GdkScreen *scr = gdk_screen_get_default();
-        int W = 600, H = 720;
+        int W, H = 940;
         gdk_screen_get_monitor_workarea(scr, gdk_screen_get_primary_monitor(scr), &wa);
+        W = wa.width * 6 / 10;
+        if (W < 640) W = 640;
+        if (W > 1100) W = 1100;
         if (wa.height > 200 && H > wa.height - 30) H = wa.height - 30;
         if (wa.width > 200 && W > wa.width - 40) W = wa.width - 40;
         w_simWin = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-        gtk_window_set_title(GTK_WINDOW(w_simWin), "Simulator - " APP_NAME);
+        gtk_window_set_title(GTK_WINDOW(w_simWin), "Virtual kit - " APP_NAME);
         gtk_window_set_transient_for(GTK_WINDOW(w_simWin), GTK_WINDOW(w_main));   /* stays above the editor */
         gtk_window_set_default_size(GTK_WINDOW(w_simWin), W, H);
         gtk_window_add_accel_group(GTK_WINDOW(w_simWin), g_accel);                 /* F6, F8, F9 work here too */
@@ -843,6 +999,7 @@ static void sim_set_float(int on)
         gtk_container_add(GTK_CONTAINER(w_simWin), w_simBox);
         if (wa.width > 200) gtk_window_move(GTK_WINDOW(w_simWin), wa.x + wa.width - W - 4, wa.y + 4);
         gtk_widget_show_all(w_simWin);
+        gtk_widget_grab_focus(w_simArea);
         on_speed(GTK_RANGE(w_speed), NULL);
     } else {
         gtk_paned_pack2(GTK_PANED(w_hpaned), w_simBox, TRUE, FALSE);
@@ -881,6 +1038,10 @@ static void do_run(void)
     if (is_busy()) { gtk_widget_error_bell(w_main); return; }
     abs = assemble(1);
     if (!abs) return;
+    if (port_is_virtual()) {
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(w_simCheck), TRUE);
+        kitsim_go_on(&g_sim);
+    }
     start_job(JOB_RUN, abs, 1);
     free(abs);
 }
@@ -960,11 +1121,22 @@ static gboolean on_out_button(GtkWidget *w, GdkEventButton *ev, gpointer data)
 }
 
 /* ------------------------------------------------------------------ ports */
+static void port_changed(void);
+
+/* is the port "Virtual kit" chosen? */
+static int port_is_virtual(void)
+{
+    gchar *name = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(w_port));
+    int yes = name && strcmp(name, KP_VIRTUAL) == 0;
+    g_free(name);
+    return yes;
+}
+
 static void fill_ports(void)
 {
     char names[KP_MAXPORTS][KP_NAMELEN];
     gchar *cur = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(w_port));
-    int n, i, sel = 0;
+    int n, i, sel = 0, was = port_is_virtual();
     n = kp_list(names, KP_MAXPORTS);
     g_fillingPorts = 1;
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(w_port));
@@ -973,18 +1145,20 @@ static void fill_ports(void)
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(w_port), names[i]);
         if (cur && strcmp(cur, names[i]) == 0) sel = i + 1;
     }
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(w_port), KP_VIRTUAL);
+    if (was && !(g_autoVirtual && n > 0)) sel = n + 1;
+    if (n == 0 && sel == 0) { sel = n + 1; g_autoVirtual = 1; }
+    if (n > 0) g_autoVirtual = 0;
     gtk_combo_box_set_active(GTK_COMBO_BOX(w_port), sel);
     g_fillingPorts = 0;
     g_free(cur);
-    if (n == 0) {
-        outf(KO_WARN, "No serial port found on this PC. Connect the kit with a USB-to-RS232 adapter "
-             "(or a COM port), then press Refresh.");
-        return;
-    }
-    {
+    if (n == 0)
+        outf(KO_WARN, "No serial port on this PC: Run on Kit (F5) uses the virtual kit on the right.\n"
+             "For the real kit connect a USB-to-RS232 adapter (or a COM port), then press Refresh.");
+    else {
         char list[KP_MAXPORTS * (KP_NAMELEN + 2)] = "";
         for (i = 0; i < n; i++) { if (i) strcat(list, ", "); strcat(list, names[i]); }
-        outf(KO_INFO, "Serial ports on this PC: %s", list);
+        outf(KO_INFO, "Serial ports on this PC: %s. Without the kit: port \"" KP_VIRTUAL "\".", list);
     }
     for (i = 0; i < n; i++) {           /* the most common problem on Linux: no permission */
         if (access(names[i], R_OK | W_OK) != 0 && errno == EACCES) {
@@ -993,22 +1167,40 @@ static void fill_ports(void)
             break;
         }
     }
+    if (port_is_virtual() != was) port_changed();
+}
+
+static void port_changed(void)
+{
+    gchar *name = gtk_combo_box_get_active(GTK_COMBO_BOX(w_port)) > 0 ?
+                  gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(w_port)) : NULL;
+    g_mutex_lock(&g_mx);
+    snprintf(g_jobPort, sizeof g_jobPort, "%s", name ? name : "");
+    g_mutex_unlock(&g_mx);
+    g_sim.panel.cable = port_is_virtual();
+    if (!start_job(JOB_PORT, NULL, 0))
+        outf(KO_WARN, "Busy - the port change will apply after the current job.");
+    else if (port_is_virtual())
+        outf(KO_INFO, "Port: " KP_VIRTUAL " (the kit on the screen; its SELECT MODE switch must be on PC)");
+    else
+        outf(KO_INFO, "Port: %s", name ? name : "Auto (find the kit on any serial port)");
+    g_free(name);
 }
 
 static void on_port_changed(GtkComboBox *c, gpointer data)
 {
-    gchar *name;
-    (void)data;
+    (void)c; (void)data;
     if (g_fillingPorts) return;
-    name = gtk_combo_box_get_active(c) > 0 ? gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(c)) : NULL;
-    g_mutex_lock(&g_mx);
-    snprintf(g_jobPort, sizeof g_jobPort, "%s", name ? name : "");
-    g_mutex_unlock(&g_mx);
-    if (!start_job(JOB_PORT, NULL, 0))
-        outf(KO_WARN, "Busy - the port change will apply after the current job.");
-    else
-        outf(KO_INFO, "Port: %s", name ? name : "Auto (find the kit on any serial port)");
-    g_free(name);
+    g_autoVirtual = 0;
+    port_changed();
+}
+
+/* the serial cable on the board was clicked: plug it in or out */
+static void toggle_cable(void)
+{
+    GtkTreeModel *m = gtk_combo_box_get_model(GTK_COMBO_BOX(w_port));
+    if (is_busy()) { gtk_widget_error_bell(w_main); return; }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(w_port), port_is_virtual() ? 0 : gtk_tree_model_iter_n_children(m, NULL) - 1);
 }
 
 static void set_busy_ui(int busy, const char *port)
@@ -1213,6 +1405,7 @@ static void act_find(void)    { start_job(JOB_FIND, NULL, 0); }
 static void act_clear(void)   { gtk_text_buffer_set_text(b_out, "", -1); g_outAtLineStart = 1; }
 static void act_help(void)    { show_text_box("How to use - " APP_NAME, KITUI_HELP); }
 static void act_conn(void)    { show_text_box("Connecting the kit", KITUI_CONN); }
+static void act_vkit(void)    { show_text_box("The virtual kit", KITUI_VKIT); }
 static void act_about(void)   { show_text_box("About", KITUI_ABOUT); }
 static void act_kitlog(void)
 {
@@ -1280,18 +1473,27 @@ static GtkWidget *make_menu(void)
     add_item(m, "_Find kit (connect)", act_find, 0, 0);
     add_item(m, "_Clear output", act_clear, 0, 0);
     m = add_menu(bar, "_Simulator");
-    add_item(m, "_Run in simulator", act_simrun, GDK_KEY_F6, 0);
+    add_item(m, "_Run on the virtual kit", act_simrun, GDK_KEY_F6, 0);
     add_item(m, "_Step (one instruction)", act_simstep, GDK_KEY_F8, 0);
     add_item(m, "_Pause", act_simpause, GDK_KEY_F9, 0);
-    add_item(m, "R_eset", act_simreset, 0, 0);
+    add_item(m, "R_eset (the kit's RESET button)", act_simreset, 0, 0);
     add_sep(m);
-    w_simCheck = gtk_check_menu_item_new_with_mnemonic("Show simulator _panel");
+    w_simCheck = gtk_check_menu_item_new_with_mnemonic("Show the _virtual kit");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(w_simCheck), TRUE);
     g_signal_connect(w_simCheck, "toggled", G_CALLBACK(on_sim_panel), NULL);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), w_simCheck);
     w_floatCheck = gtk_check_menu_item_new_with_mnemonic("Separate _window");
     g_signal_connect(w_floatCheck, "toggled", G_CALLBACK(on_sim_float), NULL);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), w_floatCheck);
+    w_bigCheck = gtk_check_menu_item_new_with_mnemonic("_Big displays instead of the board");
+    g_signal_connect(w_bigCheck, "toggled", G_CALLBACK(on_sim_big), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), w_bigCheck);
+    {
+        GtkWidget *snd = gtk_check_menu_item_new_with_mnemonic("S_ound of the speaker");
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(snd), TRUE);
+        g_signal_connect(snd, "toggled", G_CALLBACK(on_sim_sound), NULL);
+        gtk_menu_shell_append(GTK_MENU_SHELL(m), snd);
+    }
     m = add_menu(bar, "E_xamples");                  /* built into the program: no folder needed */
     for (i = 0; i < kit_nexamples; i++) {
         GtkWidget *it = gtk_menu_item_new_with_label(kit_examples[i].menu);
@@ -1306,6 +1508,7 @@ static GtkWidget *make_menu(void)
     }
     m = add_menu(bar, "_Help");
     add_item(m, "_How to use", act_help, GDK_KEY_F1, 0);
+    add_item(m, "The _virtual kit", act_vkit, 0, 0);
     add_item(m, "_Connecting the kit", act_conn, 0, 0);
     add_item(m, "Kit _log", act_kitlog, 0, 0);
     add_sep(m);
@@ -1412,48 +1615,57 @@ static GtkWidget *sim_button(const char *label, void (*fn)(void), const char *ti
 {
     GtkWidget *b = make_button(label, fn);
     gtk_widget_set_tooltip_text(b, tip);
+    gtk_button_set_focus_on_click(GTK_BUTTON(b), FALSE);     /* the keyboard stays with the board or the editor */
     return b;
 }
 
-/* right side: simulator buttons, speed and the kit picture */
+/* right side: buttons, speed and the virtual kit */
 static GtkWidget *build_sim_panel(void)
 {
-    GtkWidget *box, *row, *srow, *lbl, *frame;
+    GtkWidget *box, *row, *frame;
     int i;
     box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
-    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
     gtk_container_set_border_width(GTK_CONTAINER(row), 6);
-    gtk_box_pack_start(GTK_BOX(row), sim_button("Run (F6)", act_simrun, "Run the program in the simulator (no kit needed)"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(row), sim_button("Step (F8)", act_simstep, "Run one instruction; the next line is marked yellow"), FALSE, FALSE, 0);
-    w_simPause = sim_button("Pause (F9)", act_simpause, "Stop here (Run continues, Step goes on one by one)");
+    gtk_box_pack_start(GTK_BOX(row), sim_button("Run F6", act_simrun, "Run the program on the virtual kit"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), sim_button("Step F8", act_simstep, "Run one instruction; the next line is marked yellow"), FALSE, FALSE, 0);
+    w_simPause = sim_button("Pause F9", act_simpause, "Stop here (Run goes on, Step goes on one by one)");
     gtk_box_pack_start(GTK_BOX(row), w_simPause, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(row), sim_button("Reset", act_simreset, "Start the program again from 0000:1000"), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
-
-    srow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_widget_set_margin_left(srow, 8);
-    gtk_widget_set_margin_right(srow, 8);
-    lbl = gtk_label_new("Speed:");
-    gtk_box_pack_start(GTK_BOX(srow), lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), sim_button("Reset", act_simreset, "The RESET button of the kit"), FALSE, FALSE, 0);
+    w_simBig = sim_button("Displays", act_simbig, "All displays in big instead of the board, and back");
+    gtk_box_pack_start(GTK_BOX(row), w_simBig, FALSE, FALSE, 0);
     w_speed = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 6, 1);
     gtk_scale_set_draw_value(GTK_SCALE(w_speed), FALSE);
     gtk_range_set_round_digits(GTK_RANGE(w_speed), 0);
     for (i = 0; i <= 6; i++) gtk_scale_add_mark(GTK_SCALE(w_speed), i, GTK_POS_BOTTOM, NULL);
     gtk_range_set_value(GTK_RANGE(w_speed), 6);
-    gtk_widget_set_size_request(w_speed, 110, -1);
+    gtk_widget_set_size_request(w_speed, 80, -1);
     gtk_widget_set_tooltip_text(w_speed, "Slow motion: move left to watch the displays change step by step");
     g_signal_connect(w_speed, "value-changed", G_CALLBACK(on_speed), NULL);
-    gtk_box_pack_start(GTK_BOX(srow), w_speed, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), w_speed, TRUE, TRUE, 0);
     w_speedLbl = gtk_label_new("");
-    gtk_label_set_width_chars(GTK_LABEL(w_speedLbl), 20);
+    gtk_label_set_width_chars(GTK_LABEL(w_speedLbl), 7);
     gtk_misc_set_alignment(GTK_MISC(w_speedLbl), 0, 0.5);
-    gtk_box_pack_start(GTK_BOX(srow), w_speedLbl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), srow, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), w_speedLbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
 
     w_simArea = gtk_drawing_area_new();
-    gtk_widget_set_size_request(w_simArea, 300, 330);
+    gtk_widget_set_size_request(w_simArea, 360, 360);
+    gtk_widget_set_can_focus(w_simArea, TRUE);
+    gtk_widget_add_events(w_simArea, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK |
+                          GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK | GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK |
+                          GDK_FOCUS_CHANGE_MASK);
     g_signal_connect(w_simArea, "draw", G_CALLBACK(on_sim_draw), NULL);
+    g_signal_connect(w_simArea, "button-press-event", G_CALLBACK(on_sim_button), NULL);
+    g_signal_connect(w_simArea, "button-release-event", G_CALLBACK(on_sim_button), NULL);
+    g_signal_connect(w_simArea, "motion-notify-event", G_CALLBACK(on_sim_motion), NULL);
+    g_signal_connect(w_simArea, "leave-notify-event", G_CALLBACK(on_sim_leave), NULL);
+    g_signal_connect(w_simArea, "scroll-event", G_CALLBACK(on_sim_scroll), NULL);
+    g_signal_connect(w_simArea, "key-press-event", G_CALLBACK(on_sim_key), NULL);
+    g_signal_connect(w_simArea, "key-release-event", G_CALLBACK(on_sim_key), NULL);
+    g_signal_connect(w_simArea, "focus-in-event", G_CALLBACK(on_sim_focus), NULL);
+    g_signal_connect(w_simArea, "focus-out-event", G_CALLBACK(on_sim_focus), NULL);
     frame = gtk_frame_new(NULL);
     gtk_frame_set_shadow_type(GTK_FRAME(frame), GTK_SHADOW_IN);
     gtk_container_add(GTK_CONTAINER(frame), w_simArea);
@@ -1476,7 +1688,7 @@ static void build_window(void)
     gdk_screen_get_monitor_workarea(scr, gdk_screen_get_primary_monitor(scr), &wa);
     if (wa.width > 200 && W > wa.width - 16) W = wa.width - 16;
     if (wa.height > 200 && H > wa.height - 40) H = wa.height - 40;
-    simW = W * 45 / 100;
+    simW = W * 48 / 100;
     if (W - simW < 620) simW = W - 620;
     if (simW < 330) simW = 330;
 
@@ -1612,13 +1824,14 @@ int main(int argc, char **argv)
     g_redo = g_ptr_array_new_with_free_func(undo_free_act);
     make_folders();
     set_icon();
-    kitsim_unload(&g_sim);          /* empty simulator: nothing loaded yet */
-    g_sim.panel.speed = 1.0;
+    g_sim.sound = kitsound_play;
+    kitsim_open(&g_sim);
     build_window();
 
     set_editor_text("", NULL, NULL, NULL);       /* always start with an empty editor */
-    outf(KO_INFO, APP_NAME " " APP_VERSION " - write a program, press F7 to assemble, F5 to run it on the kit.");
-    outf(KO_INFO, "Kit: SELECT MODE switch = PC. If it does not answer, press RESET on the kit. Help: F1.");
+    outf(KO_INFO, APP_NAME " " APP_VERSION " - F7: assemble, F5: run on the kit,\n"
+         "F6: run on the virtual kit (right side), F8: step, F1: help.");
+    outf(KO_INFO, "Kit: SELECT MODE switch = PC. If it does not answer, press RESET on the kit.");
     fill_ports();
     set_busy_ui(0, NULL);
     gtk_widget_show_all(w_main);
@@ -1634,9 +1847,12 @@ int main(int argc, char **argv)
     if (argc > 1) open_path(argv[1]);
 
     g_thread = g_thread_new("kit", worker, NULL);
+    g_simTick = g_get_monotonic_time();
+    g_simTimer = g_timeout_add(30, sim_timer, NULL);
     gtk_main();
     stop_worker();
-    sim_stop_timer();
-    kitsim_unload(&g_sim);
+    if (g_simTimer) g_source_remove(g_simTimer);
+    kitsound_close();
+    kitsim_close(&g_sim);
     return 0;
 }

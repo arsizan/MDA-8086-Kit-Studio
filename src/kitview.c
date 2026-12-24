@@ -1,7 +1,10 @@
-/* kitview.c - the Simulator panel's picture (see kitview.h). Designed for 580 x 640 and
- * scaled to the panel's size. Light colours, every LED drawn with a clear outline. */
+/* kitview.c - information beside the board, and the big displays (see kitview.h). Light colours,
+ * every LED drawn with a clear outline. */
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "kitboard.h"
 #include "kitview.h"
 
 #define DW 580.0
@@ -44,6 +47,18 @@ static void P(V *v, const double *xy, int n, unsigned fill)
     v->d->poly(v->d->ctx, t, n < 8 ? n : 8, fill);
 }
 
+/* text that must not get longer than w: cut with dots (letters are taken as a bit more than half as
+   wide as high) */
+static void Tw(V *v, double x, double y, double w, const char *s, double size, int flags, unsigned color)
+{
+    char t[200];
+    int max = (int)(w / (size * ((flags & KV_MONO) ? 0.605 : 0.545)));
+    if ((int)strlen(s) <= max || max < 4) { T(v, x, y, s, size, flags, color); return; }
+    if (max > (int)sizeof t - 1) max = (int)sizeof t - 1;
+    snprintf(t, sizeof t, "%.*s...", max - 3, s);
+    T(v, x, y, t, size, flags, color);
+}
+
 /* colour between a and b (k = 0..255) */
 static unsigned mix(unsigned a, unsigned b, int k)
 {
@@ -79,60 +94,100 @@ static void bin8(unsigned v, char *out)
 
 void kitview_speed_text(double speed, char *buf, int size)
 {
-    if (speed >= 0.999) snprintf(buf, size, "1x (real kit)");
-    else snprintf(buf, size, "1/%.0fx (slow motion)", 1.0 / speed);
+    if (speed >= 0.999) snprintf(buf, (size_t)size, "1x (real kit)");
+    else snprintf(buf, (size_t)size, "1/%.0fx (slow motion)", 1.0 / speed);
 }
 
-/* ------------------------------------------------------------------ parts */
-static void status_strip(V *v, const KitPanel *p)
+/* ------------------------------------------------------------------ state */
+int kitview_running(const KitPanel *p)
 {
-    const KitView *k = &p->v;
-    const char *pill;
-    unsigned pc;
-    char buf[200], b2[64];
-    R(v, 8, 8, 564, 36, 8, C_CARD, C_CARDLINE);
-    if (!p->have) { pill = "NO PROGRAM"; pc = 0x8A96A3; }
-    else if (k->stop >= 0) { pill = "STOPPED"; pc = 0xD93025; }
-    else if (p->running) { pill = "RUNNING"; pc = 0x1E9E4A; }
-    else if (k->insns == 0) { pill = "READY"; pc = 0x1E6FD9; }
-    else { pill = "PAUSED"; pc = 0xE08A00; }
-    R(v, 14, 14, 96, 24, 12, pc, KV_NONE);
-    T(v, 62, 19, pill, 11, KV_BOLD | KV_CENTER, 0xFFFFFF);
-    if (!p->have) {
-        T(v, 120, 19, "Run (F6) or Step (F8): the program in the editor is loaded here.", 11.5, 0, C_SUB);
+    return p->sw.power && !p->paused && p->v.stop < 0 && !p->v.in_rom && p->v.ended != VM_HLT;
+}
+
+/* what the kit is doing: a word for the coloured label, one line of text, one more line */
+static void state_text(const KitPanel *p, const char **word, unsigned *color, unsigned *ink, char *a, int an, char *b, int bn)
+{
+    const KitVmView *k = &p->v;
+    int why = k->stop >= 0 ? k->stop : k->ended;
+    a[0] = b[0] = 0;
+    *ink = C_TEXT;
+    if (!p->sw.power) {
+        *word = "OFF"; *color = 0x8A96A3;
+        snprintf(a, (size_t)an, "The kit has no power.");
+        snprintf(b, (size_t)bn, "Click the POWER switch (top right of the board).");
         return;
     }
-    if (k->stop >= 0) {
-        switch (k->stop) {
-        case SIM_INT3:    snprintf(buf, sizeof buf, "INT 3: back to the kit's monitor."); break;
-        case SIM_HLT:     snprintf(buf, sizeof buf, "HLT: the CPU stopped."); break;
-        case SIM_DOS:     snprintf(buf, sizeof buf, "INT 21H is DOS - the kit has no DOS."); break;
-        case SIM_INT:     snprintf(buf, sizeof buf, "INT %02XH: the kit has no handler for it.", k->stop_int & 0xFF); break;
-        case SIM_BADOP:   snprintf(buf, sizeof buf, "Byte %02XH is not an 8086 instruction.", k->stop_op & 0xFF); break;
-        case SIM_NOT8086: snprintf(buf, sizeof buf, "Instruction %02XH is not on the 8086 (80186+).", k->stop_op & 0xFF); break;
-        case SIM_OUTSIDE: snprintf(buf, sizeof buf, "Ran past the end of the program (end with a JMP loop)."); break;
-        case SIM_ROM:     snprintf(buf, sizeof buf, "Jumped into the monitor ROM."); break;
-        case SIM_DIV0:    snprintf(buf, sizeof buf, "Divide error (divide by 0 or result too big)."); break;
-        default:          snprintf(buf, sizeof buf, "Stopped."); break;
+    if (k->stop >= 0 || k->ended >= 0) {
+        *ink = k->stop >= 0 || why == VM_HLT ? 0xB3261E : C_TEXT;
+        switch (why) {
+        case VM_INT3:    snprintf(a, (size_t)an, "INT 3: back to the kit's monitor."); break;
+        case VM_HLT:     snprintf(a, (size_t)an, "HLT: the CPU stopped. RESET or MON goes on."); break;
+        case VM_DOS:     snprintf(a, (size_t)an, "INT 21H is DOS - the kit has no DOS."); break;
+        case VM_INTR:    snprintf(a, (size_t)an, "INT %02XH: the program has no handler for it.", k->what & 0xFF); break;
+        case VM_BADOP:   snprintf(a, (size_t)an, "Byte %02XH is not an 8086 instruction.", k->what & 0xFF); break;
+        case VM_NOT8086: snprintf(a, (size_t)an, "Instruction %02XH is not on the 8086 (80186+).", k->what & 0xFF); break;
+        case VM_EMPTY:   snprintf(a, (size_t)an, "Ran past the end (use a JMP loop or INT 3)."); break;
+        case VM_ROM:     snprintf(a, (size_t)an, "Jumped into the monitor ROM."); break;
+        case VM_DIV0:    snprintf(a, (size_t)an, "Divide error: by 0, or the result is too big."); break;
+        case VM_MON:     snprintf(a, (size_t)an, "MON key: the monitor stopped the program."); break;
+        default:         snprintf(a, (size_t)an, "Stopped."); break;
         }
-        T(v, 120, 19, buf, 11.5, 0, 0xB3261E);
-    } else if (p->running) {
-        kitview_speed_text(p->speed, b2, sizeof b2);
-        snprintf(buf, sizeof buf, "%s   %.2f s of kit time   %lu instructions", b2,
-                 (double)k->cycles / SIM_CLOCK, k->insns);
-        T(v, 120, 19, buf, 11.5, 0, C_TEXT);
-    } else if (p->line > 0) {
-        snprintf(buf, sizeof buf, "Next: line %d", p->line);
-        T(v, 120, 19, buf, 11.5, KV_BOLD, C_TEXT);
-        T(v, 214, 19, p->line_text, 11.5, KV_MONO, C_TEXT);
-    } else {
-        T(v, 120, 19, "Next instruction:", 11.5, KV_BOLD, C_TEXT);
     }
-    snprintf(buf, sizeof buf, "CS:IP %04X:%04X", k->cs, k->ip);
-    if (!p->running || k->stop >= 0) T(v, 566, 21, buf, 10.5, KV_MONO | KV_RIGHT, C_SUB);
+    if (k->stop >= 0) {
+        *word = "STOPPED"; *color = 0xD93025;
+        if (p->line > 0) snprintf(b, (size_t)bn, "Line %d:  %s", p->line, p->line_text);
+        else snprintf(b, (size_t)bn, "at %04X:%04X", k->stop_cs, k->stop_ip);
+    } else if (p->paused) {
+        *word = k->insns ? "PAUSED" : "READY"; *color = k->insns ? 0xE08A00 : 0x1E6FD9;
+        a[0] = 0; *ink = C_TEXT;
+        if (p->line > 0) { snprintf(a, (size_t)an, "Next: line %d", p->line); snprintf(b, (size_t)bn, "%s", p->line_text); }
+        else snprintf(a, (size_t)an, "Next instruction at %04X:%04X", k->cs, k->ip);
+    } else if (k->ended == VM_HLT) {
+        *word = "HALT"; *color = 0xD93025;
+        if (p->line > 0) snprintf(b, (size_t)bn, "Line %d:  %s", p->line, p->line_text);
+    } else if (k->in_rom) {
+        *word = "MONITOR"; *color = 0x1E6FD9;
+        if (k->ended >= 0) {
+            if (p->line > 0) snprintf(b, (size_t)bn, "It was at line %d:  %s", p->line, p->line_text);
+            else snprintf(b, (size_t)bn, "It was at %04X:%04X", k->stop_cs, k->stop_ip);
+        } else if (p->sw.pc_mode) {
+            snprintf(a, (size_t)an, "PC mode: the monitor waits for the PC (serial cable).");
+            snprintf(b, (size_t)bn, p->cable ? "F5 sends the program. Commands: the box at the bottom."
+                     : "F6 runs the program. For F5 choose the port \"Virtual kit\".");
+        } else {
+            snprintf(a, (size_t)an, "KIT mode: type on the keypad.");
+            snprintf(b, (size_t)bn, "AD address   DA data   + next   GO run   STP step");
+        }
+    } else {
+        char sp[48];
+        *word = "RUNNING"; *color = 0x1E9E4A;
+        kitview_speed_text(p->speed, sp, sizeof sp);
+        snprintf(a, (size_t)an, "%s   %.2f s of kit time", sp, p->seconds);
+        if (k->busy_lost) snprintf(b, (size_t)bn, "%d LCD writes lost: LCD busy (check 02H, or wait).", k->busy_lost);
+        else snprintf(b, (size_t)bn, "%lu instructions", (unsigned long)k->insns);
+    }
 }
 
-static void dot_matrix(V *v, const KitView *k)
+static void pill(V *v, double x, double y, double w, const char *word, unsigned color)
+{
+    R(v, x, y, w, 22, 11, color, KV_NONE);
+    T(v, x + w / 2, y + 4, word, 11, KV_BOLD | KV_CENTER, 0xFFFFFF);
+}
+
+/* ------------------------------------------------------------------ big displays */
+static void status_strip(V *v, const KitPanel *p)
+{
+    char a[160], b[160];
+    const char *word;
+    unsigned color, ink;
+    state_text(p, &word, &color, &ink, a, sizeof a, b, sizeof b);
+    R(v, 8, 8, 564, 36, 8, C_CARD, C_CARDLINE);
+    pill(v, 14, 15, 80, word, color);
+    Tw(v, 104, b[0] ? 11 : 19, 464, a, 11, 0, ink);
+    if (b[0]) Tw(v, 104, 26, 464, b, 10.5, p->paused ? KV_MONO : 0, C_SUB);
+}
+
+static void dot_matrix(V *v, const KitVmView *k)
 {
     const double px = 26, r = 10, bx = 78, by = 104;      /* pitch, LED radius, board corner */
     char s[8];
@@ -172,7 +227,7 @@ static void vseg(V *v, double x, double y1, double y2, double t, unsigned c)
     P(v, p, 6, c);
 }
 
-static void seven_seg(V *v, const KitView *k)
+static void seven_seg(V *v, const KitVmView *k)
 {
     static const unsigned ledc[4] = { C_RED, C_GREEN, C_YELLOW, C_RED };
     static const unsigned ledl[4] = { C_REDLINE, C_GREENLINE, C_YELLOWLINE, C_REDLINE };
@@ -212,27 +267,29 @@ static void seven_seg(V *v, const KitView *k)
     T(v, 459, 334, buf, 10, KV_CENTER, C_SUB);
 }
 
-static void lcd(V *v, const KitView *k)
+/* the LCD with its dots, as on the board */
+static void lcd_image(V *v, double x, double y, double w, double h, const KitPanel *p)
 {
-    unsigned glass = k->lcd_on ? 0xB9D88C : 0xCBD0C6, cell = k->lcd_on ? 0xAACB7B : 0xC2C7BC;
-    int r, i;
+    int W = (int)(w * v->s + 0.5), H = (int)(h * v->s + 0.5);
+    unsigned *px;
+    if (W < 16 || H < 8) return;
+    px = (unsigned *)malloc((size_t)W * (size_t)H * sizeof *px);
+    if (!px) return;
+    board_lcd(px, W, H, &p->v, p->sw.vr1, p->sw.power);
+    v->d->image(v->d->ctx, (int)(v->ox + x * v->s + 0.5), (int)(v->oy + y * v->s + 0.5), W, H, px);
+    free(px);
+}
+
+static void lcd(V *v, const KitPanel *p)
+{
     card(v, 8, 360, 564, 88, "LCD 16 x 2", NULL);
     T(v, 20, 386, "00H command", 10, 0, C_SUB);
     T(v, 20, 400, "04H data", 10, 0, C_SUB);
     T(v, 20, 414, "02H status", 10, 0, C_SUB);
-    R(v, 136, 368, 428, 72, 6, glass, 0x6F8A4F);
-    for (r = 0; r < 2; r++)
-        for (i = 0; i < 16; i++) {
-            char ch[2];
-            double x = 146 + i * 25.5, y = 375 + r * 31;
-            R(v, x, y, 23, 28, 2, cell, KV_NONE);
-            ch[0] = k->lcd[r][i];
-            ch[1] = 0;
-            if (k->lcd_on && ch[0] != ' ') T(v, x + 11.5, y + 4, ch, 18, KV_MONO | KV_BOLD | KV_CENTER, 0x1D3010);
-        }
+    lcd_image(v, 136, 366, 428, 76, p);
 }
 
-static void registers(V *v, const KitView *k)
+static void registers(V *v, const KitVmView *k, double secs)
 {
     static const char *const fl = "ODITSZAPC";
     static const unsigned fbit[9] = { 0x800, 0x400, 0x200, 0x100, 0x80, 0x40, 0x10, 0x04, 0x01 };
@@ -260,13 +317,13 @@ static void registers(V *v, const KitView *k)
         R(v, x, 541, 19, 19, 4, on ? 0x1E6FD9 : 0xEDF0F3, on ? KV_NONE : 0xD6DBE1);
         T(v, x + 9.5, 544, ch, 11, KV_BOLD | KV_CENTER, on ? 0xFFFFFF : 0x9AA5B1);
     }
-    snprintf(buf, sizeof buf, "kit time %.3f s   %lu instructions", (double)k->cycles / SIM_CLOCK, k->insns);
+    snprintf(buf, sizeof buf, "kit time %.3f s   %lu instructions", secs, (unsigned long)k->insns);
     T(v, 20, 575, buf, 10, 0, C_SUB);
     T(v, 20, 595, "Flags: O overflow, D direction, I interrupt, T trap,", 9.5, 0, C_FAINT);
     T(v, 20, 609, "S sign, Z zero, A aux carry, P parity, C carry", 9.5, 0, C_FAINT);
 }
 
-static void ports(V *v, const KitView *k)
+static void ports(V *v, const KitVmView *k)
 {
     static const char *const pn[4] = { "A ", "B ", "C ", "CR" };
     char buf[64], b[9];
@@ -299,7 +356,226 @@ void kitview_draw(const KitDraw *d, double w, double h, const KitPanel *p)
     status_strip(&v, p);
     dot_matrix(&v, &p->v);
     seven_seg(&v, &p->v);
-    lcd(&v, &p->v);
-    registers(&v, &p->v);
+    lcd(&v, p);
+    registers(&v, &p->v, p->seconds);
     ports(&v, &p->v);
+}
+
+/* ------------------------------------------------------------------ information beside the board */
+static void small_card(V *v, double x, double y, double w, double h, const char *title)
+{
+    R(v, x, y, w, h, 7, C_CARD, C_CARDLINE);
+    if (title) T(v, x + 10, y + 6, title, 10.5, KV_BOLD, C_SUB);
+}
+
+static void i_state(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    char a[160], b[160];
+    const char *word;
+    unsigned color, ink;
+    state_text(p, &word, &color, &ink, a, sizeof a, b, sizeof b);
+    small_card(v, x, y, w, h, NULL);
+    pill(v, x + 8, y + (h - 22) / 2, 78, word, color);
+    Tw(v, x + 96, b[0] ? y + h / 2 - 15 : y + h / 2 - 7.5, w - 100, a, 12, 0, ink);
+    if (b[0]) Tw(v, x + 96, y + h / 2 + 1, w - 100, b, 11, p->paused || (p->line > 0 && (p->v.stop >= 0 || p->v.ended >= 0)) ? KV_MONO : 0, C_SUB);
+}
+
+/* registers and flags: 13 values in columns of 'cols' */
+static void i_regs(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    static const char *const nm[13] = { "AX", "BX", "CX", "DX", "SI", "DI", "BP", "SP", "CS", "DS", "ES", "SS", "IP" };
+    static const char *const fl = "ODITSZAPC";
+    static const unsigned fbit[9] = { 0x800, 0x400, 0x200, 0x100, 0x80, 0x40, 0x10, 0x04, 0x01 };
+    const KitVmView *k = &p->v;
+    unsigned val[13];
+    double cw = (w - 16) / 4, fx, fw;
+    char s[8];
+    int i;
+    val[0] = k->ax; val[1] = k->bx; val[2] = k->cx; val[3] = k->dx; val[4] = k->si; val[5] = k->di; val[6] = k->bp;
+    val[7] = k->sp; val[8] = k->cs; val[9] = k->ds; val[10] = k->es; val[11] = k->ss; val[12] = k->ip;
+    small_card(v, x, y, w, h, NULL);
+    for (i = 0; i < 13; i++) {
+        double cx = x + 10 + (i % 4) * cw, cy = y + 8 + (i / 4) * 20;
+        T(v, cx, cy, nm[i], 12, KV_MONO, C_SUB);
+        snprintf(s, sizeof s, "%04X", val[i]);
+        T(v, cx + 20, cy, s, 12, KV_MONO | KV_BOLD, C_TEXT);
+    }
+    fx = x + 10 + cw; fw = (w - 20 - cw) / 9;
+    for (i = 0; i < 9; i++) {
+        int on = (k->flags & fbit[i]) != 0;
+        s[0] = fl[i]; s[1] = 0;
+        R(v, fx + i * fw, y + 67, fw - 2.5, 17, 4, on ? 0x1E6FD9 : 0xEDF0F3, on ? KV_NONE : 0xD6DBE1);
+        T(v, fx + i * fw + (fw - 2.5) / 2, y + 69, s, 10.5, KV_BOLD | KV_CENTER, on ? 0xFFFFFF : 0x9AA5B1);
+    }
+}
+
+/* stepping motor on P10, and what comes from or goes to the analog world */
+static void i_motor(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    const KitVmView *k = &p->v;
+    double r = (h - 14) / 2, cx = x + 10 + r, cy = y + h / 2, a = k->motor * 3.14159265358979 / 180, tx = cx + r + 12, q[8];
+    double nx = sin(a), ny = -cos(a), left;
+    char s[80];
+    int i;
+    small_card(v, x, y, w, h, NULL);
+    C(v, cx, cy, r, 0xE9EDF1, 0x98A3AF, 1.2);
+    for (i = 0; i < 12; i++) {
+        double t = i * 3.14159265358979 / 6;
+        C(v, cx + sin(t) * (r - 4), cy - cos(t) * (r - 4), i % 3 ? 0.9 : 1.7, 0x7B8794, KV_NONE, 0);
+    }
+    C(v, cx, cy, r * 0.62, 0xC3CAD2, 0x7B8794, 1);
+    q[0] = cx + nx * (r - 8); q[1] = cy + ny * (r - 8);
+    q[2] = cx - ny * r * 0.16 + nx * r * 0.1; q[3] = cy + nx * r * 0.16 + ny * r * 0.1;
+    q[4] = cx - nx * r * 0.25; q[5] = cy - ny * r * 0.25;
+    q[6] = cx + ny * r * 0.16 + nx * r * 0.1; q[7] = cy - nx * r * 0.16 + ny * r * 0.1;
+    P(v, q, 4, 0xD93025);
+    C(v, cx, cy, r * 0.13, 0xF2F4F7, 0x5B6672, 1);
+    left = x + w - tx - 6;
+    snprintf(s, sizeof s, "Stepping motor  %.1f deg", k->motor);
+    Tw(v, tx, y + 8, left, s, 11, KV_BOLD, C_TITLE);
+    snprintf(s, sizeof s, "D/A  %.2f V%s", k->dac_v, p->sw.p8 == 1 ? "  (level meter)" : p->sw.p8 == 2 ? "  (to DIP2-1)" : "");
+    Tw(v, tx, y + 27, left, s, 11, 0, C_TEXT);
+    if (p->sw.p6_adc) snprintf(s, sizeof s, "A/D  %.2f V  = %02XH", k->adc_v, k->adc_code);
+    else snprintf(s, sizeof s, "A/D  %.2f V  (P6: matrix)", k->adc_v);
+    Tw(v, tx, y + 45, left, s, 11, 0, C_TEXT);
+    snprintf(s, sizeof s, "TH1  %.1f C", p->sw.temp);
+    Tw(v, tx, y + 63, left, s, 11, 0, C_TEXT);
+}
+
+static void i_lcd(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    small_card(v, x, y, w, h, NULL);
+    lcd_image(v, x + 7, y + 7, w - 14, h - 14, p);
+}
+
+static void i_ports(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    static const char *const nm[3] = { "8255 #1 18H", "8255 #2 19H", "8255 #3 21H" };
+    static const char *const hd[4] = { "A", "B", "C", "control" };
+    const KitVmView *k = &p->v;
+    double c0 = 88, cw = (w - c0 - 62) / 3;
+    char s[24], b[9];
+    int i, j;
+    small_card(v, x, y, w, h, NULL);
+    for (j = 0; j < 4; j++) T(v, x + c0 + j * cw, y + 6, hd[j], 10.5, KV_BOLD, C_SUB);
+    for (i = 0; i < 3; i++) {
+        const unsigned char *lat = i == 0 ? k->p1 : i == 1 ? k->p2 : k->p3;
+        unsigned cr = i == 0 ? k->p1cr : i == 1 ? k->p2cr : k->p3cr;
+        double cy = y + 26 + i * 20;
+        T(v, x + 10, cy, nm[i], 10.5, 0, C_TITLE);
+        for (j = 0; j < 3; j++) {
+            bin8(lat[j], b);
+            if (cw > 78) snprintf(s, sizeof s, "%02X %s", lat[j], b);
+            else snprintf(s, sizeof s, "%02X", lat[j]);
+            T(v, x + c0 + j * cw, cy, s, 10.5, KV_MONO, cr ? C_TEXT : C_FAINT);
+        }
+        if (cr) { snprintf(s, sizeof s, "%02X", cr); T(v, x + c0 + 3 * cw, cy, s, 10.5, KV_MONO | KV_BOLD, C_TEXT); }
+        else T(v, x + c0 + 3 * cw, cy, "not set", 10.5, 0, C_FAINT);
+    }
+}
+
+static void i_keys(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    small_card(v, x, y, w, h, p->keyboard ? "Your keyboard types on the kit now:" : "Click the board, then your keyboard types on the kit:");
+    T(v, x + 10, y + 24, "0-9  A-F  +  -  :", 11, KV_BOLD, C_TEXT);
+    T(v, x + 128, y + 24, "Enter = +    Backspace = -    M = MON", 11, 0, C_TEXT);
+    T(v, x + 10, y + 41, "Q = AD    W = DA    G = GO    S = STP    R = REG", 11, 0, C_TEXT);
+}
+
+/* one line about the part under the mouse, "" = none */
+static const char *hint_text(const KitPanel *p, char *s, int n)
+{
+    if (p->hot < 0) return "";
+    if (p->hot == BP_TH1) snprintf(s, (size_t)n, "TH1 (thermistor): %.1f C.  Drag, or turn the mouse wheel.", p->sw.temp);
+    else if (p->hot == BP_VR2) snprintf(s, (size_t)n, "VR2: %.2f V for the A/D converter (DIP2-4).  Drag, or turn the mouse wheel.", p->sw.vr2 * 5);
+    else if (p->hot == BP_SERIAL) snprintf(s, (size_t)n, "RS-232C cable: click to %s (port \"Virtual kit\").", p->cable ? "pull it out" : "plug it in");
+    else return board_hint(p->hot);
+    return s;
+}
+
+static void i_hint(V *v, double x, double y, double w, double h, const KitPanel *p)
+{
+    char s[160];
+    const char *t = hint_text(p, s, sizeof s);
+    if (!*t) {
+        T(v, x + 10, y + h / 2 - 7, "Move the mouse over a key, switch, jumper or knob: here you see what it does.", 11, 0, C_SUB);
+        return;
+    }
+    R(v, x, y, w, h, 7, 0xFFF8DC, 0xE6D48A);
+    T(v, x + 10, y + h / 2 - 7, t, 11, 0, C_TEXT);
+}
+
+/* the same in two lines */
+static void i_hint2(V *v, double x, double y, double w, const KitPanel *p)
+{
+    char s[160], a[120];
+    const char *t = hint_text(p, s, sizeof s);
+    if (!*t) {
+        T(v, x + 10, y + 5, "Move the mouse over a key, switch, jumper or knob:", 11, 0, C_SUB);
+        T(v, x + 10, y + 21, "here you see what it does.", 11, 0, C_SUB);
+        return;
+    }
+    R(v, x, y, w, 42, 7, 0xFFF8DC, 0xE6D48A);
+    if (strlen(t) > 64) {
+        int n = 64;
+        while (n > 20 && t[n] != ' ') n--;
+        snprintf(a, sizeof a, "%.*s", n, t);
+        T(v, x + 10, y + 5, a, 11, 0, C_TEXT);
+        T(v, x + 10, y + 21, t + n + 1, 11, 0, C_TEXT);
+    } else T(v, x + 10, y + 13, t, 11, 0, C_TEXT);
+}
+
+/* heights in design units */
+#define H_STATE 42
+#define H_HINT  26
+#define H_REGS  92
+#define H_LCD   92
+#define H_KEYS  62
+#define GAP     6
+
+double kitview_low(double z, int with_registers)
+{
+    return ceil((GAP + H_STATE + GAP + (with_registers ? H_REGS + GAP : 0) + H_HINT + GAP) * z);
+}
+
+void kitview_info(const KitDraw *d, double x, double y, double w, double h, double z, int tall, const KitPanel *p)
+{
+    V v;
+    v.d = d;
+    d->rect(d->ctx, x, y, w, h, 0, C_BG, KV_NONE);
+    if (tall) {                                  /* one column beside the board */
+        double W = 420, H = GAP + H_STATE + GAP + H_LCD + GAP + H_REGS + GAP + H_REGS + GAP + H_LCD + GAP + H_KEYS + GAP + 44 + GAP;
+        double zw = w / W, zh = h / H, cy = GAP, left;
+        if (z > zw) z = zw;
+        if (z > zh) z = zh;
+        v.s = z; v.oy = y;
+        left = (w - W * z) / 2;
+        v.ox = x + (left > 20 * z ? 20 * z : left);
+        i_state(&v, GAP, cy, W - 2 * GAP, H_STATE, p); cy += H_STATE + GAP;
+        i_lcd(&v, GAP, cy, W - 2 * GAP, H_LCD, p); cy += H_LCD + GAP;
+        i_regs(&v, GAP, cy, W - 2 * GAP, H_REGS, p); cy += H_REGS + GAP;
+        i_ports(&v, GAP, cy, W - 2 * GAP, H_LCD, p); cy += H_LCD + GAP;
+        i_motor(&v, GAP, cy, W - 2 * GAP, H_REGS, p); cy += H_REGS + GAP;
+        i_keys(&v, GAP, cy, W - 2 * GAP, H_KEYS, p); cy += H_KEYS + GAP;
+        i_hint2(&v, GAP, cy, W - 2 * GAP, p);
+    } else {                                     /* rows below the board: as many as fit */
+        double W, cy = GAP, lw, left;
+        v.s = z; v.ox = x; v.oy = y;
+        W = w / z;
+        left = h / z - (GAP + H_STATE + GAP + H_HINT + GAP);
+        i_state(&v, GAP, cy, W - 2 * GAP, H_STATE, p); cy += H_STATE + GAP;
+        lw = (W - 3 * GAP) * 0.54;
+        if (left >= H_REGS + GAP - 0.5) {
+            i_regs(&v, GAP, cy, lw, H_REGS, p);
+            i_motor(&v, 2 * GAP + lw, cy, W - 3 * GAP - lw, H_REGS, p);
+            cy += H_REGS + GAP; left -= H_REGS + GAP;
+        }
+        if (left >= H_LCD + GAP - 0.5) {
+            i_lcd(&v, GAP, cy, lw, H_LCD, p);
+            i_ports(&v, 2 * GAP + lw, cy, W - 3 * GAP - lw, H_LCD, p);
+            cy += H_LCD + GAP; left -= H_LCD + GAP;
+        }
+        if (left >= H_KEYS + GAP - 0.5) { i_keys(&v, GAP, cy, W - 2 * GAP, H_KEYS, p); cy += H_KEYS + GAP; }
+        i_hint(&v, GAP, cy, W - 2 * GAP, H_HINT, p);
+    }
 }

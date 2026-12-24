@@ -8,9 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "kitport.h"
+#include "kitvport.h"
 
 struct KitPort {
-    HANDLE h;
+    HANDLE h;                   /* NULL = the virtual kit */
     char   name[KP_NAMELEN];
 };
 
@@ -89,6 +90,11 @@ KitPort *kp_open(const char *name, char *err, int errsize)
     COMMTIMEOUTS to;
     KitPort *p;
 
+    if (strcmp(name, KP_VIRTUAL) == 0) {
+        p = vport_open() ? (KitPort *)calloc(1, sizeof *p) : NULL;
+        if (p) snprintf(p->name, sizeof p->name, "%s", name);
+        return p;
+    }
     snprintf(path, sizeof path, "\\\\.\\%s", name);
     h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -150,7 +156,7 @@ KitPort *kp_open(const char *name, char *err, int errsize)
 void kp_close(KitPort *p)
 {
     if (!p) return;
-    CloseHandle(p->h);
+    if (p->h) CloseHandle(p->h); else vport_close();
     free(p);
 }
 
@@ -159,6 +165,7 @@ const char *kp_name(const KitPort *p) { return p ? p->name : ""; }
 int kp_write(KitPort *p, const char *buf, int n)
 {
     DWORD done = 0;
+    if (!p->h) return vport_write(buf, n);
     if (!WriteFile(p->h, buf, (DWORD)n, &done, NULL)) {
         DWORD errs;
         ClearCommError(p->h, &errs, NULL);
@@ -170,6 +177,7 @@ int kp_write(KitPort *p, const char *buf, int n)
 int kp_read(KitPort *p, char *buf, int max)
 {
     DWORD got = 0;
+    if (!p->h) return vport_read(buf, max);
     if (!ReadFile(p->h, buf, (DWORD)max, &got, NULL)) {
         DWORD errs;
         DWORD e = GetLastError();
@@ -184,7 +192,8 @@ int kp_read(KitPort *p, char *buf, int max)
 
 void kp_flush_input(KitPort *p)
 {
-    PurgeComm(p->h, PURGE_RXCLEAR);
+    if (!p->h) vport_flush();
+    else PurgeComm(p->h, PURGE_RXCLEAR);
 }
 
 unsigned kp_ms(void) { return (unsigned)GetTickCount(); }

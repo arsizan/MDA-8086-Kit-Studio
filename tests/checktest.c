@@ -5,6 +5,7 @@
 #include "../src/kitasm.h"
 #include "../src/kitsim.h"
 #include "../src/kithint.h"
+#include "../src/kitcheck.h"
 static char *slurp(const char *p)
 {
     FILE *f = fopen(p, "rb"); long n; char *b;
@@ -32,6 +33,9 @@ int main(int argc, char **argv)
             printf("OK: %d bytes\n", r.len);
             kit_simulate(r.code, r.len, KIT_ORG, 12.0, &rep);
             t = kit_sim_text(&rep, 1);
+            printf("%s", t);
+            free(t);
+            t = kit_device_text(r.code, r.len, KIT_ORG, 12.0);
             printf("%s", t);
             free(t);
         }

@@ -1,4 +1,4 @@
-# MDA-8086 Kit Studio 3.0 - source
+# MDA-8086 Kit Studio 4.0 - source
 
 Windows: one 32-bit Win32 program (C, no runtime besides Windows' own msvcrt.dll);
 runs on Windows XP SP3, 7, 8, 10, 11 (32 and 64 bit).
@@ -6,33 +6,54 @@ Linux: one GTK 3 program for 64-bit (x86_64) and 32-bit (i386) PCs, Intel or AMD
 glibc 2.17 and the GTK 3.10 API, so it runs on Linux from about 2014 on.
 
 ## Parts
-- `src/main.c`        - Windows window: editor, output pane, menus, worker thread, Simulator panel
-                        (right side, or its own window: Simulator > Separate window; drawn with
-                        GDI+ loaded at run time, text with GDI)
+The window
+- `src/main.c`        - Windows window: editor, output pane, menus, worker thread, the virtual kit
+                        (right side, or its own window: Simulator > Separate window). The board is a
+                        bitmap from `kitboard`; the rest is drawn with GDI+ (loaded at run time) and GDI
+                        into a memory picture, then copied, so nothing flickers or stays behind when the
+                        window changes its size
 - `src/main_gtk.c`    - Linux window (GTK 3): the same menus, buttons and behaviour (editor with
-                        undo/redo, output pane, double-click to the error line, file drop),
-                        Simulator panel drawn with cairo, next line marked yellow
-- `src/kitview.c`     - the Simulator panel's picture, shared by both windows: status, dot matrix,
-                        LEDs + 7-segment, LCD 16x2, registers + flags, 8255 ports; one layout
-                        (580 x 640, scaled to the panel) drawn through 4 callbacks (rect, circle,
-                        polygon, text); light colours, every LED with an outline
+                        undo/redo, output pane, double-click to the error line, file drop), virtual kit
+                        drawn with cairo (HiDPI too), next line marked yellow
 - `src/kitui.c`       - shared by both windows: Assemble and its report (messages, hints, machine
-                        code, kit check), help texts, line numbers in messages, the Simulator's
-                        control (loads the editor's program again only when the text changed,
-                        runs it in real time at the chosen speed, steps, finds the source line)
+                        code, kit check), help texts, line numbers in messages
 - `src/kitbuiltin.c`  - built-in examples and templates (Examples / Templates menus, no folder);
                         made by `tools/gen_builtin.py` from the .ASM files in `src/builtin`
                         (the script also makes `src/icon_png.h`, the Linux window icon)
+
+The virtual kit (no window code in it; the same on Windows and Linux)
+- `src/kitcpu.c`      - the 8086: every instruction and flag, clock counts from the manual, prefetch
+                        queue not modelled; reports instructions that are not in the 8086 manual
+- `src/kitvm.c`       - the board around it: memory map, port decoder, LCD (HD44780 with its busy times),
+                        keypad, three 8255s, 8253, 8259, 8251, speaker, D/A + level meter, A/D, dot matrix,
+                        7-segment, LEDs, stepping motor, status LEDs, all switches, jumpers and knobs.
+                        Addresses and wiring: circuit sheets of the manual, board VER 9.1
+- `src/kitrom.c`      - the monitor program in the kit's ROM (KIT mode: keypad + LCD, PC mode: serial
+                        commands). Own work, written from the manual: source `src/rom/KITMON.ASM`,
+                        assembled with this program and packed by `tools/gen_rom.py`
+- `src/kitlcdfont.h`  - 5 x 7 letters of the LCD (own drawing)
+- `src/kitgfx.c`      - small drawing library: smooth shapes, shadows, light, stroke-font text
+- `src/kitfont.h`     - the lettering: Hershey fonts (free, with acknowledgement; `tools/gen_font.py`)
+- `src/kitboard.c`    - the picture of the board in units of 1/70 inch at any size, and what can be
+                        touched on it. The still picture is drawn once per size, then only the parts
+                        that change
+- `src/kitview.c`     - the information beside or below the board (state, registers, ports, motor,
+                        voltages, hint) and the "big displays" view, through callbacks (rect, circle,
+                        polygon, text, image)
+- `src/kitpanel.c`    - puts these together for the windows: run / step / pause / reset, source line,
+                        layout, mouse, PC keyboard, key queue, sound, serial cable
+- `src/kitvport.c`    - the virtual serial cable: port "Virtual kit" for `kitcore`
+- `src/kitsound.c`    - the speaker's sound (Windows waveOut, Linux ALSA; both loaded at run time)
+
+Assembler, kit check, real kit
 - `src/kitasm.c`      - built-in assembler wrapper (JWasm -> MZ image -> .ABS, like MEXE2ABS);
                         reads JWasm's listing (-Fl) for the source line of every code byte
 - `src/kithint.c`     - plain-language hints for common assembler errors (looks at the error line)
-- `src/kitsim.c`      - kit check: 8086 interpreter with 8086 clock counts + model of the kit's
-                        8255s (dot matrix 18H/1AH/1CH/1EH, 7-segment 19H/1FH); describes what the
-                        displays would show and warns about unknown ports, missing 8255 setup,
-                        INT 21H, 80186+ instructions, running off the end of the program.
-                        Also the Simulator's live machine (KitMachine: run, step, reset, view):
-                        LED brightness from how long each LED was on (scanned dot matrix),
-                        HD44780 subset for the LCD (00H command, 04H data, 02H status)
+- `src/kitsim.c`      - kit check, first half: 8086 interpreter + the two 8255s; pictures of the dot
+                        matrix, 7-segment digits, warnings about unknown ports, missing 8255 setup,
+                        INT 21H, 80186+ instructions, running off the end of the program
+- `src/kitcheck.c`    - second half: the program runs 12 s on the virtual kit; LCD, LEDs, level meter,
+                        motor, speaker, keypad, A/D converter and interrupts in words
 - `src/kitcore.c`     - MDA-8086 serial monitor protocol (find kit, L download, G run, commands);
                         words such as "Execute" are searched only in the visible characters the
                         kit sent (a NUL byte cannot hide them); every byte sent/received goes to
@@ -44,12 +65,16 @@ glibc 2.17 and the GTK 3.10 API, so it runs on Linux from about 2014 on.
                         a clear message when the user is not in the port's group (dialout)
 - `jwasm/`            - JWasm 2.21 assembler sources (Sybase Open Watcom Public License 1.0, see jwasm/License.html);
                         compiled with `-Dexit=jw_exit` so a fatal assembler error cannot close the program
+
+Other folders
 - `res/`              - icon, manifest (common controls 6, DPI aware, asInvoker), version info
 - `linux/`            - `kitstudio` (starts the 64- or 32-bit program, says how to get GTK 3 if it
                         is missing) and `install.sh` (menu entry for the user, no root needed)
-- `tests/`            - fake MDA-8086 kit on a pseudo-terminal, protocol/assembler/GUI tests
-                        (`gui_test.py` Windows under Wine, `gui_test_linux.py` Linux),
-                        `tests/sim/` kit-check tests (CPU compared with Unicorn, fuzzing)
+- `docs/`             - the web page (GitHub Pages) and the pictures of the README
+- `tests/`            - `vkit/` the virtual kit driven from Python (monitor as in the manual, every built-in
+                        example) and the CPU test; `gui_test.py` the real window with the virtual kit,
+                        both systems; `fakekit.py` + `run_proto_tests.py` a fake kit on a pseudo-terminal
+                        for the serial protocol; `sim/` kit-check tests (CPU compared with Unicorn, fuzzing)
 
 ## Build
 Windows program (built on Linux):
@@ -67,6 +92,45 @@ Linux program:
   Files are saved with CR LF line ends on Linux too, as the lab's DOS/Windows tools expect.
 
 Built-in examples/templates: change the .ASM files in src/builtin, then `python3 tools/gen_builtin.py`.
+Monitor program: change src/rom/KITMON.ASM, assemble it (tests/asmtest.c), then `python3 tools/gen_rom.py KITMON.ABS`.
+
+## Tests that were run (4.0)
+The virtual kit
+- CPU: 74,545 recordings of single instructions on a real 8086 chip (SingleStepTests/8086, 400 files):
+  same registers, flags and memory every time (tests/vkit/cputest.c)
+- monitor program: the KIT mode key sequences and the PC mode commands of the manual give the texts of
+  the manual on the LCD and the serial line (tests/vkit/test_monitor.py)
+- all 14 built-in examples do what their first line says: digits, colours, LCD text, all 24 key codes,
+  the pitch of 8 notes, motor angle, level meter, voltages, interrupts (tests/vkit/test_examples.py)
+- the 72 sample programs of the kit's own CD run as described; a Tic-Tac-Toe game that other students
+  wrote for the real kit (BCV_mp.asm on GitHub, two typing errors corrected) can be played
+- 5,000 random programs with random clicks, keys, serial bytes, switches and window sizes under
+  AddressSanitizer / UBSan (tests/vkit/fuzz.c): one overflow in the baud rate comparison found and
+  fixed, none in the 2,700 programs after that
+- sound: the Linux (ALSA) and Windows (waveOut) output written into a file instead of a sound card:
+  every piece complete and in order, right pitch
+
+The windows (tests/gui_test.py, 1920 x 1080; it finds the board in screenshots)
+- Windows program under Wine, Linux native, x86_64 and i386 release programs: F6 shows the three-colour
+  rows, RESET makes them dark, F5 over the virtual cable (found, sent, started, waits for RESET the
+  second time, sent again), a program typed on the keypad and started with GO, separate window
+  maximised = one complete board, F6 there, closed again = board back beside the editor, no GTK warnings
+- by hand: 100 %, 125 % and 150 % scaling, 1024 x 768 (separate window opens by itself), 1366 x 768
+- the Windows program running with all displays on in the maximised window for 5.5 minutes: right speed
+  (329 s of kit time), memory constant at 69 MB
+
+Everything else
+- serial protocol (tests/run_proto_tests.py, fake kit on a pseudo-terminal): the 9 scenarios pass with
+  the Linux and the Windows port code
+- kit check on 91 programs (the CD's and the built-in ones) compared with 3.0: same dot matrix pictures,
+  digits and warnings; the "not shown by this check" lines are gone, because `kitcheck.c` now describes
+  those parts, and ports 11H-17H (speaker) and 18H as A/D converter no longer give a warning
+- assembler: unchanged since 3.0
+- release programs: need at most GLIBC_2.17; libraries: GTK 3, GDK, GLib/GIO/GObject, Pango,
+  gdk-pixbuf, cairo, libdl; ALSA only if it is there; no SSE in the 32-bit and no AVX in the 64-bit
+  program; the Windows program imports only functions that Windows XP has
+- not tested: a real sound card, Windows on real hardware, and the points where the manual
+  contradicts itself (key codes of REG, + and -; built as in its table: 13H, 15H, 14H)
 
 ## Tests that were run (3.0)
 Kept short on purpose (3.0 adds the Simulator; the kit protocol code did not change).

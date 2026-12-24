@@ -8,6 +8,7 @@
  * - sends the program with the kit's L command and starts it with G 0000:1000
  * - terminal line for the kit's monitor commands (D, E, R, ...)
  * - built-in example programs and templates
+ * - the virtual kit: the whole board on the screen, with keypad, LCD, displays and serial cable
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -26,6 +27,8 @@
 #include "kithint.h"
 #include "kitui.h"
 #include "kitbuiltin.h"
+#include "kitvport.h"
+#include "kitsound.h"
 #include "resource.h"
 
 #define WM_KITTEXT  (WM_APP + 1)     /* wParam = kind, lParam = malloc'd text */
@@ -34,12 +37,12 @@
 enum {
     IDC_EDIT = 100, IDC_OUT, IDC_CMD, IDC_STATUS, IDC_PORT,
     IDC_ASM, IDC_RUN, IDC_STOP, IDC_REFRESH, IDC_SEND, IDC_PORTLBL,
-    IDC_SIMVIEW, IDC_SIMRUN, IDC_SIMSTEP, IDC_SIMPAUSE, IDC_SIMRESET, IDC_SPEED, IDC_SPEEDLBL,
+    IDC_SIMVIEW, IDC_SIMRUN, IDC_SIMSTEP, IDC_SIMPAUSE, IDC_SIMRESET, IDC_SPEED, IDC_SPEEDLBL, IDC_SIMBIG,
     IDM_NEW = 200, IDM_OPEN, IDM_SAVE, IDM_SAVEAS, IDM_EXIT,
     IDM_UNDO, IDM_CUT, IDM_COPY, IDM_PASTE, IDM_SELALL,
     IDM_ASM, IDM_RUN, IDM_SENDABS, IDM_STOP, IDM_FIND, IDM_CLEAR,
-    IDM_HELP, IDM_HELP_CONN, IDM_KITLOG, IDM_ABOUT,
-    IDM_SIMRUN, IDM_SIMSTEP, IDM_SIMPAUSE, IDM_SIMRESET, IDM_SIMPANEL, IDM_SIMFLOAT,
+    IDM_HELP, IDM_HELP_CONN, IDM_HELP_VKIT, IDM_KITLOG, IDM_ABOUT,
+    IDM_SIMRUN, IDM_SIMSTEP, IDM_SIMPAUSE, IDM_SIMRESET, IDM_SIMPANEL, IDM_SIMFLOAT, IDM_SIMBIG, IDM_SIMSOUND,
     IDM_EX_FIRST = 300,             /* 300.. : built-in examples (kit_examples[]) */
     IDM_TPL_FIRST = 340             /* 340.. : built-in templates (kit_templates[]) */
 };
@@ -50,13 +53,21 @@ enum { JOB_NONE, JOB_RUN, JOB_CMD, JOB_FIND, JOB_PORT };
 static HINSTANCE g_inst;
 static HWND g_main, g_edit, g_out, g_cmd, g_status, g_port, g_btnAsm, g_btnRun, g_btnStop,
             g_btnRefresh, g_btnSend, g_portLbl;
-/* Simulator panel (right side) */
-static HWND g_simView, g_btnSimRun, g_btnSimStep, g_btnSimPause, g_btnSimReset, g_speed, g_speedLbl;
+/* the virtual kit (right side) */
+static HWND g_simView, g_btnSimRun, g_btnSimStep, g_btnSimPause, g_btnSimReset, g_btnSimBig, g_speed, g_speedLbl;
 static KitSimCtl g_sim;
-static int g_simShown = 1, g_speedIdx = 6;
-static HWND g_simWin;              /* Simulator > Separate window: the panel in its own window */
+static int g_simShown = 1, g_speedIdx = 6, g_sound = 1;
+static HWND g_simWin;              /* Simulator > Separate window: the kit in its own window */
 static int g_simFloat, g_narrow;   /* g_narrow: screen too small for both side by side */
-static DWORD g_simTick;
+static LARGE_INTEGER g_simTick, g_tickFreq;
+static HDC g_viewDC;               /* the kit's picture, always complete; painting only copies it */
+static HBITMAP g_viewBmp;
+static HGDIOBJ g_viewOld;
+static unsigned *g_viewBits;       /* 0x00RRGGBB, top row first */
+static int g_viewW, g_viewH, g_sizing;
+static unsigned long g_markKey;    /* the editor line that was marked last */
+static int g_markFrom, g_markTo;   /* and the letters selected for it */
+static int g_autoVirtual;          /* the port "Virtual kit" was chosen because there is no other */
 static const double SPEEDS[7] = { 1.0 / 1000, 1.0 / 300, 1.0 / 100, 1.0 / 30, 1.0 / 10, 1.0 / 3, 1.0 };
 static HFONT g_fontMono, g_fontUI;
 static HACCEL g_accel;
@@ -506,6 +517,8 @@ static char *assemble_ex(int quiet_dump, KitUiProgram *prog)
 }
 
 static char *assemble(int quiet_dump) { return assemble_ex(quiet_dump, NULL); }
+static int port_is_virtual(void);
+static void sim_panel_toggle(void);
 
 static void do_run(void)
 {
@@ -513,6 +526,10 @@ static void do_run(void)
     if (g_busy) { MessageBeep(MB_ICONEXCLAMATION); return; }
     abs = assemble(1);
     if (!abs) return;
+    if (port_is_virtual()) {
+        if (!g_simShown) sim_panel_toggle();
+        kitsim_go_on(&g_sim);
+    }
     start_job(JOB_RUN, abs, 1);
     free(abs);
 }
@@ -563,12 +580,24 @@ static void goto_error_line(const char *line)
 }
 
 /* ------------------------------------------------------------------ ports */
+static void port_changed(void);
+
+/* is the port "Virtual kit" chosen? */
+static int port_is_virtual(void)
+{
+    char name[KP_NAMELEN] = "";
+    int idx = (int)SendMessageA(g_port, CB_GETCURSEL, 0, 0);
+    if (idx > 0) SendMessageA(g_port, CB_GETLBTEXT, idx, (LPARAM)name);
+    return strcmp(name, KP_VIRTUAL) == 0;
+}
+
 static void fill_ports(void)
 {
     char names[KP_MAXPORTS][KP_NAMELEN];
     char cur[KP_NAMELEN] = "";
-    int n, i, sel = 0, idx = (int)SendMessageA(g_port, CB_GETCURSEL, 0, 0);
+    int n, i, sel = 0, was, idx = (int)SendMessageA(g_port, CB_GETCURSEL, 0, 0);
     if (idx > 0) SendMessageA(g_port, CB_GETLBTEXT, idx, (LPARAM)cur);
+    was = port_is_virtual();
     n = kp_list(names, KP_MAXPORTS);
     SendMessageA(g_port, CB_RESETCONTENT, 0, 0);
     SendMessageA(g_port, CB_ADDSTRING, 0, (LPARAM)"Auto (find kit)");
@@ -576,14 +605,19 @@ static void fill_ports(void)
         SendMessageA(g_port, CB_ADDSTRING, 0, (LPARAM)names[i]);
         if (cur[0] && strcmp(cur, names[i]) == 0) sel = i + 1;
     }
+    SendMessageA(g_port, CB_ADDSTRING, 0, (LPARAM)KP_VIRTUAL);
+    if (was && !(g_autoVirtual && n > 0)) sel = n + 1;
+    if (n == 0 && sel == 0) { sel = n + 1; g_autoVirtual = 1; }
+    if (n > 0) g_autoVirtual = 0;
     SendMessageA(g_port, CB_SETCURSEL, sel, 0);
-    if (n == 0) outf(KO_WARN, "No COM port found on this PC. Connect the kit with a COM port or a "
-                     "USB-to-RS232 adapter, then press Refresh.");
+    if (n == 0) outf(KO_WARN, "No COM port on this PC: Run on Kit (F5) uses the virtual kit on the right.\n"
+                     "For the real kit connect a COM port or a USB-to-RS232 adapter, then press Refresh.");
     else {
         char list[KP_MAXPORTS * 8] = "";
         for (i = 0; i < n; i++) { if (i) strcat(list, ", "); strcat(list, names[i]); }
-        outf(KO_INFO, "COM ports on this PC: %s", list);
+        outf(KO_INFO, "COM ports on this PC: %s. Without the kit: port \"" KP_VIRTUAL "\".", list);
     }
+    if (port_is_virtual() != was) port_changed();
 }
 
 static void port_changed(void)
@@ -594,11 +628,24 @@ static void port_changed(void)
     EnterCriticalSection(&g_cs);
     snprintf(g_jobPort, sizeof g_jobPort, "%s", name);
     LeaveCriticalSection(&g_cs);
+    g_sim.panel.cable = port_is_virtual();
     if (!start_job(JOB_PORT, NULL, 0)) {
         outf(KO_WARN, "Busy - the port change will apply after the current job.");
+    } else if (port_is_virtual()) {
+        outf(KO_INFO, "Port: " KP_VIRTUAL " (the kit on the screen; its SELECT MODE switch must be on PC)");
     } else {
         outf(KO_INFO, "Port: %s", name[0] ? name : "Auto (find the kit on any COM port)");
     }
+}
+
+/* the serial cable on the board was clicked: plug it in or out */
+static void toggle_cable(void)
+{
+    int n = (int)SendMessageA(g_port, CB_GETCOUNT, 0, 0);
+    if (g_busy) { MessageBeep(MB_ICONEXCLAMATION); return; }
+    g_autoVirtual = 0;
+    SendMessageA(g_port, CB_SETCURSEL, port_is_virtual() ? 0 : n - 1, 0);
+    port_changed();
 }
 
 static void set_busy_ui(int busy, const char *port)
@@ -621,7 +668,7 @@ static void show_text_box(const char *title, const char *text)
 }
 
 static void layout(void);
-/* ------------------------------------------------------------------ simulator panel */
+/* ------------------------------------------------------------------ the virtual kit */
 /* GDI+ draws smooth circles and shapes (Windows XP and later have it); without it, plain GDI */
 typedef struct { UINT32 ver; void *cb; BOOL nothread, nocodecs; } GpInput;
 typedef int (WINAPI *GpStartup_t)(ULONG_PTR *, const GpInput *, void *);
@@ -807,68 +854,248 @@ static void wd_text(void *ctx, double x, double y, const char *s, double size, i
     SelectObject(d->dc, of);
 }
 
-static LRESULT CALLBACK simview_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+static void wd_image(void *ctx, int x, int y, int w, int h, const unsigned *px)
 {
-    if (msg == WM_ERASEBKGND) return 1;
-    if (msg == WM_PAINT) {
-        PAINTSTRUCT ps;
-        RECT rc;
-        HDC dc = BeginPaint(h, &ps), mem;
-        HBITMAP bmp;
-        HGDIOBJ old;
+    WinDraw *d = (WinDraw *)ctx;
+    BITMAPINFO bi;
+    if (d->g) gp.Flush(d->g, 0);
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    StretchDIBits(d->dc, x, y, w, h, 0, 0, w, h, px, &bi, DIB_RGB_COLORS, SRCCOPY);
+}
+
+/* the picture in memory gets the size of the view */
+static int view_size(int w, int h)
+{
+    BITMAPINFO bi;
+    HBITMAP bmp;
+    void *bits = NULL;
+    HDC dc;
+    if (w < 1 || h < 1) return 0;
+    if (g_viewBits && w == g_viewW && h == g_viewH) return 1;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    dc = GetDC(g_simView);
+    bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!g_viewDC) g_viewDC = CreateCompatibleDC(dc);
+    ReleaseDC(g_simView, dc);
+    if (!bmp || !bits || !g_viewDC) { if (bmp) DeleteObject(bmp); return 0; }
+    if (g_viewBmp) { SelectObject(g_viewDC, g_viewOld); DeleteObject(g_viewBmp); }
+    g_viewBmp = bmp;
+    g_viewOld = SelectObject(g_viewDC, bmp);
+    g_viewBits = (unsigned *)bits;
+    g_viewW = w; g_viewH = h;
+    kitsim_size(&g_sim, w, h, g_dpi / 96.0);
+    return 1;
+}
+
+/* bring the picture up to date and have the changed parts painted */
+static void sim_draw(void)
+{
+    KitRect r[72], at;
+    RECT rc;
+    const unsigned *px;
+    int n, i, y, info;
+    GetClientRect(g_simView, &rc);
+    if (g_sizing && g_viewBits && (rc.right != g_viewW || rc.bottom != g_viewH)) return;    /* later, when the size is final */
+    if (!view_size(rc.right, rc.bottom)) return;
+    n = kitsim_draw(&g_sim, r, 72, &info);
+    px = kitsim_board(&g_sim, &at);
+    GdiFlush();
+    for (i = 0; i < n - info && px; i++)
+        for (y = 0; y < r[i].h; y++)
+            memcpy(g_viewBits + (size_t)(r[i].y + y) * (size_t)g_viewW + r[i].x,
+                   px + (size_t)(r[i].y - at.y + y) * (size_t)at.w + (r[i].x - at.x), (size_t)r[i].w * 4);
+    if (info) {
         WinDraw d;
         KitDraw kd;
+        d.dc = g_viewDC;
+        d.g = NULL;
+        if (gp.ok && gp.FromHDC(g_viewDC, &d.g) == 0) gp.Smoothing(d.g, 4);      /* anti-aliased */
+        else d.g = NULL;
+        kd.ctx = &d;
+        kd.rect = wd_rect;
+        kd.circle = wd_circle;
+        kd.poly = wd_poly;
+        kd.text = wd_text;
+        kd.image = wd_image;
+        kitsim_info(&g_sim, &kd);
+        if (d.g) { gp.Flush(d.g, 0); gp.DelGraphics(d.g); }
+    }
+    for (i = 0; i < n; i++) {
+        rc.left = r[i].x; rc.top = r[i].y; rc.right = r[i].x + r[i].w; rc.bottom = r[i].y + r[i].h;
+        InvalidateRect(g_simView, &rc, FALSE);
+    }
+}
+
+/* the PC's key as kitsim_key wants it, 0 = not for the kit */
+static int kit_char(WPARAM vk)
+{
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return 0;
+    if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) return (int)vk;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return (int)(vk - VK_NUMPAD0) + '0';
+    switch (vk) {
+    case VK_ADD: case 0xBB: return '+';
+    case VK_SUBTRACT: case 0xBD: return '-';
+    case 0xBA: return ':';
+    case VK_RETURN: return 13;
+    case VK_BACK: return 8;
+    }
+    return 0;
+}
+
+static void sim_show(void);
+
+static LRESULT CALLBACK simview_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT rc;
+        HDC dc;
         GetClientRect(h, &rc);
-        if (rc.right > 0 && rc.bottom > 0) {
-            mem = CreateCompatibleDC(dc);
-            bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-            old = SelectObject(mem, bmp);
-            d.dc = mem;
-            d.g = NULL;
-            if (gp.ok && gp.FromHDC(mem, &d.g) == 0) gp.Smoothing(d.g, 4);   /* anti-aliased */
-            else d.g = NULL;
-            kd.ctx = &d;
-            kd.rect = wd_rect;
-            kd.circle = wd_circle;
-            kd.poly = wd_poly;
-            kd.text = wd_text;
-            kitview_draw(&kd, rc.right, rc.bottom, &g_sim.panel);
-            if (d.g) { gp.Flush(d.g, 0); gp.DelGraphics(d.g); }
-            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+        if (!g_viewBits || ((rc.right != g_viewW || rc.bottom != g_viewH) && !g_sizing)) sim_draw();
+        dc = BeginPaint(h, &ps);
+        if (g_viewBits && rc.right == g_viewW && rc.bottom == g_viewH) {
+            GdiFlush();
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+                   ps.rcPaint.bottom - ps.rcPaint.top, g_viewDC, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        } else if (g_viewBits) {        /* while the window is being resized: the old picture, stretched */
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchBlt(dc, 0, 0, rc.right, rc.bottom, g_viewDC, 0, 0, g_viewW, g_viewH, SRCCOPY);
         }
         EndPaint(h, &ps);
         return 0;
+    }
+    case WM_SIZE:
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        SetFocus(h);
+        SetCapture(h);
+        if (kitsim_mouse_down(&g_sim, (short)LOWORD(lp), (short)HIWORD(lp))) toggle_cable();
+        sim_show();
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == h) ReleaseCapture();
+        kitsim_mouse_up(&g_sim);
+        sim_show();
+        return 0;
+    case WM_CAPTURECHANGED:
+        kitsim_mouse_up(&g_sim);
+        return 0;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT t;
+        memset(&t, 0, sizeof t);
+        t.cbSize = sizeof t;
+        t.dwFlags = TME_LEAVE;
+        t.hwndTrack = h;
+        TrackMouseEvent(&t);
+        kitsim_mouse_move(&g_sim, (short)LOWORD(lp), (short)HIWORD(lp));
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        kitsim_mouse_move(&g_sim, -1, -1);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        POINT pt;
+        pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
+        ScreenToClient(h, &pt);
+        kitsim_wheel(&g_sim, pt.x, pt.y, (short)HIWORD(wp) / 120.0);
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursor(NULL, kitsim_can_click(&g_sim) ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    case WM_KEYDOWN:
+        if (kit_char(wp) && kitsim_key(&g_sim, kit_char(wp), 1)) return 0;
+        break;
+    case WM_KEYUP: {
+        int c = kit_char(wp);
+        if (c && kitsim_key(&g_sim, c, 0)) return 0;
+        break;
+    }
+    case WM_SETFOCUS: kitsim_keyboard(&g_sim, 1); return 0;
+    case WM_KILLFOCUS: kitsim_keyboard(&g_sim, 0); return 0;
     }
     return DefWindowProcA(h, msg, wp, lp);
 }
 
 static char *assemble_ex(int quiet_dump, KitUiProgram *prog);
 
-/* refresh the panel; when the program does not run, select the next line in the editor */
-static void sim_show(void)
+/* the program stands still at another line than before: select that line in the editor */
+static void sim_mark_line(void)
 {
-    kitsim_update(&g_sim);
-    InvalidateRect(g_simView, NULL, FALSE);
-    EnableWindow(g_btnSimPause, g_sim.panel.running);
-    if (!g_sim.panel.running && g_sim.panel.line > 0) {
-        int start = (int)SendMessageA(g_edit, EM_LINEINDEX, g_sim.panel.line - 1, 0);
+    const KitPanel *p = &g_sim.panel;
+    unsigned long key = (unsigned long)p->line * 64 + (unsigned long)(p->paused * 32 + (p->v.stop >= 0) * 16 + (p->v.ended & 15));
+    char *text;
+    if (p->paused) key ^= (unsigned long)p->v.insns << 16;
+    if (key == g_markKey) return;
+    g_markKey = key;
+    if (p->line <= 0) {                 /* it runs: take the selection away again, unless it is the user's */
+        DWORD a = 0, b = 0;
+        SendMessageA(g_edit, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+        if (g_markTo > g_markFrom && (int)a == g_markFrom && (int)b == g_markTo) SendMessageA(g_edit, EM_SETSEL, a, a);
+        g_markFrom = g_markTo = 0;
+        return;
+    }
+    text = editor_text();
+    if (text && kitsim_same_source(&g_sim, text)) {
+        int start = (int)SendMessageA(g_edit, EM_LINEINDEX, p->line - 1, 0);
         if (start >= 0) {
             int len = (int)SendMessageA(g_edit, EM_LINELENGTH, start, 0);
             SendMessageA(g_edit, EM_SETSEL, start, start + len);
             SendMessageA(g_edit, EM_SCROLLCARET, 0, 0);
+            g_markFrom = start;
+            g_markTo = start + len;
         }
     }
+    free(text);
 }
 
-/* the editor's program in the simulator: assembled again only when the text changed */
+static void sim_show(void)
+{
+    static int pause_on = -1;
+    int run = kitview_running(&g_sim.panel);
+    if (run != pause_on) { EnableWindow(g_btnSimPause, run); pause_on = run; }
+    if (g_simShown && !IsIconic(g_simFloat ? g_simWin : g_main)) sim_draw();
+    sim_mark_line();
+}
+
+/* every 30 ms: the kit lives for the time that has passed */
+static void sim_timer(void)
+{
+    LARGE_INTEGER now;
+    double dt;
+    QueryPerformanceCounter(&now);
+    dt = (double)(now.QuadPart - g_simTick.QuadPart) / (double)g_tickFreq.QuadPart;
+    g_simTick = now;
+    if (!g_simShown && !vport_in_use()) return;
+    kitsim_tick(&g_sim, dt);
+    sim_show();
+}
+
+/* the editor's program in the kit: assembled again only when the text changed */
 static int sim_prepare(int *fresh)
 {
     char *text = editor_text(), *abs;
     KitUiProgram prog;
     *fresh = 0;
+    if (!g_sim.vm) return 0;
     if (text && kitsim_same_source(&g_sim, text)) { free(text); return 1; }
     free(text);
     memset(&prog, 0, sizeof prog);
@@ -878,7 +1105,7 @@ static int sim_prepare(int *fresh)
     text = editor_text();
     kitsim_load(&g_sim, &prog, text ? text : "");
     free(text);
-    outf(KO_INFO, "Simulator: program loaded (%d bytes at 0000:1000).", g_sim.prog.len);
+    outf(KO_INFO, "Virtual kit: program loaded (%d bytes at 0000:1000).", g_sim.prog.len);
     *fresh = 1;
     return 1;
 }
@@ -887,10 +1114,7 @@ static void sim_run(void)
 {
     int fresh;
     if (!sim_prepare(&fresh)) return;
-    if (g_sim.panel.v.stop >= 0) kitsim_reset(&g_sim);     /* it had stopped: start again */
-    g_sim.panel.running = 1;
-    g_simTick = GetTickCount();
-    SetTimer(g_main, 2, 30, NULL);
+    kitsim_run(&g_sim);
     sim_show();
 }
 
@@ -898,26 +1122,18 @@ static void sim_step(void)
 {
     int fresh;
     if (!sim_prepare(&fresh)) return;
-    KillTimer(g_main, 2);
-    g_sim.panel.running = 0;
-    if (!fresh) {                       /* just loaded: first show where it starts */
-        if (g_sim.panel.v.stop >= 0) kitsim_reset(&g_sim);
-        else kitsim_step(&g_sim);
-    }
+    if (!fresh) kitsim_step(&g_sim);    /* just loaded: first show where it starts */
     sim_show();
 }
 
 static void sim_pause(void)
 {
-    if (!g_sim.panel.running) return;
-    g_sim.panel.running = 0;
-    KillTimer(g_main, 2);
+    kitsim_pause(&g_sim);
     sim_show();
 }
 
 static void sim_reset(void)
 {
-    KillTimer(g_main, 2);
     kitsim_reset(&g_sim);
     sim_show();
 }
@@ -932,7 +1148,23 @@ static void sim_speed_changed(void)
     if (g_speedIdx == 6) snprintf(buf, sizeof buf, "Speed 1x");
     else snprintf(buf, sizeof buf, "Speed 1/%.0fx", 1.0 / SPEEDS[g_speedIdx]);
     SetWindowTextA(g_speedLbl, buf);
-    InvalidateRect(g_simView, NULL, FALSE);
+}
+
+/* board <-> all displays in big */
+static void sim_big(void)
+{
+    g_sim.big = !g_sim.big;
+    CheckMenuItem(GetMenu(g_main), IDM_SIMBIG, g_sim.big ? MF_CHECKED : MF_UNCHECKED);
+    SetWindowTextA(g_btnSimBig, g_sim.big ? "Board" : "Displays");
+    kitsim_size(&g_sim, g_viewW, g_viewH, g_dpi / 96.0);
+    sim_show();
+}
+
+static void sim_sound(void)
+{
+    g_sound = !g_sound;
+    g_sim.sound = g_sound ? kitsound_play : NULL;
+    CheckMenuItem(GetMenu(g_main), IDM_SIMSOUND, g_sound ? MF_CHECKED : MF_UNCHECKED);
 }
 
 static void sim_float(int on);
@@ -948,6 +1180,7 @@ static void sim_panel_toggle(void)
     ShowWindow(g_btnSimStep, sw);
     ShowWindow(g_btnSimPause, sw);
     ShowWindow(g_btnSimReset, sw);
+    ShowWindow(g_btnSimBig, sw);
     ShowWindow(g_speed, sw);
     ShowWindow(g_speedLbl, sw);
     CheckMenuItem(GetMenu(g_main), IDM_SIMPANEL, g_simShown ? MF_CHECKED : MF_UNCHECKED);
@@ -962,9 +1195,13 @@ static void sim_layout(int simX, int y, int simW, int bottom)
     MoveWindow(g_btnSimRun, x, y, S(64), bh, TRUE); x += S(64) + S(4);
     MoveWindow(g_btnSimStep, x, y, S(64), bh, TRUE); x += S(64) + S(4);
     MoveWindow(g_btnSimPause, x, y, S(70), bh, TRUE); x += S(70) + S(4);
-    MoveWindow(g_btnSimReset, x, y, S(52), bh, TRUE); x += S(52) + S(8);
+    MoveWindow(g_btnSimReset, x, y, S(52), bh, TRUE); x += S(52) + S(4);
+    if (simW >= S(470)) { MoveWindow(g_btnSimBig, x, y, S(68), bh, TRUE); x += S(68) + S(4); }
+    else MoveWindow(g_btnSimBig, -S(200), y, S(68), bh, TRUE);          /* no room: Simulator menu */
+    x += S(4);
     {
         int lw = S(86), tw = simX + simW - x - lw;
+        if (tw > S(260)) tw = S(260);
         if (tw < S(70)) tw = S(70);
         MoveWindow(g_speed, x, y, tw, bh, TRUE);
         MoveWindow(g_speedLbl, x + tw + S(2), y + S(5), lw - S(2), bh - S(5), TRUE);
@@ -992,6 +1229,8 @@ static LRESULT CALLBACK simwin_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
     case WM_HSCROLL:
         return SendMessageA(g_main, msg, wp, lp);
+    case WM_ENTERSIZEMOVE: g_sizing = 1; return 0;
+    case WM_EXITSIZEMOVE: g_sizing = 0; InvalidateRect(g_simView, NULL, FALSE); return 0;
     case WM_CLOSE:
         sim_float(0);                   /* closing it puts the simulator back into the main window */
         return 0;
@@ -1001,30 +1240,33 @@ static LRESULT CALLBACK simwin_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static void sim_float(int on)
 {
-    HWND kids[7];
+    HWND kids[8];
     int i;
     if (on == g_simFloat) return;
     kids[0] = g_btnSimRun; kids[1] = g_btnSimStep; kids[2] = g_btnSimPause; kids[3] = g_btnSimReset;
-    kids[4] = g_speed; kids[5] = g_speedLbl; kids[6] = g_simView;
+    kids[4] = g_speed; kids[5] = g_speedLbl; kids[6] = g_simView; kids[7] = g_btnSimBig;
     if (on) {
         RECT wa, rc;
-        int w = S(600), h = S(720);
+        int w, h = S(940);
         if (!g_simShown) sim_panel_toggle();
         if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) { wa.left = wa.top = 0; wa.right = 1024; wa.bottom = 740; }
+        w = (wa.right - wa.left) * 6 / 10;
+        if (w < S(600)) w = S(600);
+        if (w > S(1100)) w = S(1100);
         if (w > wa.right - wa.left) w = wa.right - wa.left;
         if (h > wa.bottom - wa.top) h = wa.bottom - wa.top;
         /* owned by the main window: it stays above the editor, like emu8086's emulator window */
-        g_simWin = CreateWindowExA(0, "KitSimWin", "Simulator - " APP_NAME, WS_OVERLAPPEDWINDOW,
+        g_simWin = CreateWindowExA(0, "KitSimWin", "Virtual kit - " APP_NAME, WS_OVERLAPPEDWINDOW,
                                    wa.right - w, wa.top, w, h, g_main, NULL, g_inst, NULL);
         if (!g_simWin) return;
-        for (i = 0; i < 7; i++) SetParent(kids[i], g_simWin);
+        for (i = 0; i < 8; i++) SetParent(kids[i], g_simWin);
         g_simFloat = 1;
         GetClientRect(g_simWin, &rc);
         sim_layout(S(6), S(6), rc.right - S(12), rc.bottom - S(6));
         ShowWindow(g_simWin, SW_SHOWNOACTIVATE);
     } else {
         g_simFloat = 0;
-        for (i = 0; i < 7; i++) SetParent(kids[i], g_main);
+        for (i = 0; i < 8; i++) SetParent(kids[i], g_main);
         if (g_simWin) DestroyWindow(g_simWin);
         g_simWin = NULL;
     }
@@ -1053,7 +1295,7 @@ static void layout(void)
         g_lastLine = -1;
     }
     if (g_simShown && !g_simFloat) {    /* the simulator takes the right part of the window */
-        simW = (rc.right - 3 * m) * 45 / 100;
+        simW = (rc.right - 3 * m) * 48 / 100;
         if (simW > rc.right - 3 * m - S(560)) simW = rc.right - 3 * m - S(560);   /* editor side first */
         if (simW < S(360)) simW = S(360);
     }
@@ -1175,13 +1417,15 @@ static HMENU make_menu(void)
     AppendMenuA(m, MF_STRING, IDM_CLEAR, "&Clear output");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)m, "&Kit");
     m = CreatePopupMenu();
-    AppendMenuA(m, MF_STRING, IDM_SIMRUN, "&Run in simulator\tF6");
+    AppendMenuA(m, MF_STRING, IDM_SIMRUN, "&Run on the virtual kit\tF6");
     AppendMenuA(m, MF_STRING, IDM_SIMSTEP, "&Step (one instruction)\tF8");
     AppendMenuA(m, MF_STRING, IDM_SIMPAUSE, "&Pause\tF9");
-    AppendMenuA(m, MF_STRING, IDM_SIMRESET, "R&eset");
+    AppendMenuA(m, MF_STRING, IDM_SIMRESET, "R&eset (the kit's RESET button)");
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuA(m, MF_STRING | (g_simShown ? MF_CHECKED : 0), IDM_SIMPANEL, "Show simulator &panel");
+    AppendMenuA(m, MF_STRING | (g_simShown ? MF_CHECKED : 0), IDM_SIMPANEL, "Show the &virtual kit");
     AppendMenuA(m, MF_STRING, IDM_SIMFLOAT, "Separate &window");
+    AppendMenuA(m, MF_STRING, IDM_SIMBIG, "&Big displays instead of the board");
+    AppendMenuA(m, MF_STRING | MF_CHECKED, IDM_SIMSOUND, "S&ound of the speaker");
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)m, "&Simulator");
     m = CreatePopupMenu();                /* built into the program: no folder needed */
     for (i = 0; i < kit_nexamples; i++)
@@ -1193,6 +1437,7 @@ static HMENU make_menu(void)
     AppendMenuA(bar, MF_POPUP, (UINT_PTR)m, "&Templates");
     m = CreatePopupMenu();
     AppendMenuA(m, MF_STRING, IDM_HELP, "&How to use\tF1");
+    AppendMenuA(m, MF_STRING, IDM_HELP_VKIT, "The &virtual kit");
     AppendMenuA(m, MF_STRING, IDM_HELP_CONN, "&Connecting the kit");
     AppendMenuA(m, MF_STRING, IDM_KITLOG, "Kit &log");
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
@@ -1258,6 +1503,7 @@ static void create_children(HWND hwnd)
     g_btnSimStep = make_button("Step F8", IDC_SIMSTEP);
     g_btnSimPause = make_button("Pause F9", IDC_SIMPAUSE);
     g_btnSimReset = make_button("Reset", IDC_SIMRESET);
+    g_btnSimBig = make_button("Displays", IDC_SIMBIG);
     EnableWindow(g_btnSimPause, FALSE);
     g_speed = CreateWindowExA(0, TRACKBAR_CLASSA, "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_AUTOTICKS,
                               0, 0, 10, 10, hwnd, (HMENU)IDC_SPEED, g_inst, NULL);
@@ -1283,11 +1529,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         create_children(hwnd);
         DragAcceptFiles(hwnd, TRUE);
         SetTimer(hwnd, 1, 150, NULL);
+        QueryPerformanceFrequency(&g_tickFreq);
+        QueryPerformanceCounter(&g_simTick);
+        SetTimer(hwnd, 2, 30, NULL);
         return 0;
 
     case WM_SIZE:
         layout();
         return 0;
+
+    case WM_ENTERSIZEMOVE: g_sizing = 1; return 0;
+    case WM_EXITSIZEMOVE: g_sizing = 0; InvalidateRect(g_simView, NULL, FALSE); return 0;
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mm = (MINMAXINFO *)lp;
@@ -1297,14 +1549,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_TIMER:
-        if (wp == 2) {                  /* simulator running */
-            DWORD now = GetTickCount();
-            kitsim_tick(&g_sim, (now - g_simTick) / 1000.0);
-            g_simTick = now;
-            if (!g_sim.panel.running) KillTimer(hwnd, 2);
-            sim_show();
-            return 0;
-        }
+        if (wp == 2) { sim_timer(); return 0; }         /* the virtual kit lives */
         update_line_col();
         return 0;
 
@@ -1376,7 +1621,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (code == EN_CHANGE) update_title();
             return 0;
         case IDC_PORT:
-            if (code == CBN_SELCHANGE) port_changed();
+            if (code == CBN_SELCHANGE) { g_autoVirtual = 0; port_changed(); }
             return 0;
         case IDC_REFRESH: fill_ports(); return 0;
         case IDM_NEW:
@@ -1404,10 +1649,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case IDM_FIND: start_job(JOB_FIND, NULL, 0); return 0;
         case IDM_CLEAR: SetWindowTextA(g_out, ""); g_outAtLineStart = 1; return 0;
-        case IDC_SIMRUN: case IDM_SIMRUN: sim_run(); return 0;
-        case IDC_SIMSTEP: case IDM_SIMSTEP: sim_step(); return 0;
-        case IDC_SIMPAUSE: case IDM_SIMPAUSE: sim_pause(); return 0;
-        case IDC_SIMRESET: case IDM_SIMRESET: sim_reset(); return 0;
+        case IDC_SIMRUN: SetFocus(g_simView); sim_run(); return 0;
+        case IDC_SIMSTEP: SetFocus(g_simView); sim_step(); return 0;
+        case IDC_SIMPAUSE: SetFocus(g_simView); sim_pause(); return 0;
+        case IDC_SIMRESET: SetFocus(g_simView); sim_reset(); return 0;
+        case IDM_SIMRUN: sim_run(); return 0;
+        case IDM_SIMSTEP: sim_step(); return 0;
+        case IDM_SIMPAUSE: sim_pause(); return 0;
+        case IDM_SIMRESET: sim_reset(); return 0;
+        case IDC_SIMBIG: SetFocus(g_simView); sim_big(); return 0;
+        case IDM_SIMBIG: sim_big(); return 0;
+        case IDM_SIMSOUND: sim_sound(); return 0;
         case IDM_SIMPANEL: sim_panel_toggle(); return 0;
         case IDM_SIMFLOAT: sim_float(!g_simFloat); return 0;
         case IDC_SEND: {
@@ -1420,6 +1672,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         case IDM_HELP: show_text_box("How to use - " APP_NAME, KITUI_HELP); return 0;
         case IDM_HELP_CONN: show_text_box("Connecting the kit", KITUI_CONN); return 0;
+        case IDM_HELP_VKIT: show_text_box("The virtual kit", KITUI_VKIT); return 0;
         case IDM_KITLOG: {
             char arg[MAX_PATH + 24];
             if (GetFileAttributesA(g_logPath) == INVALID_FILE_ATTRIBUTES) {
@@ -1458,6 +1711,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         InterlockedExchange(&g_quit, 1);
         SetEvent(g_wake);
         if (g_thread) WaitForSingleObject(g_thread, 3000);
+        kitsound_close();
         PostQuitMessage(0);
         return 0;
     }
@@ -1510,20 +1764,22 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = "KitStudioMain";
     RegisterClassExA(&wc);
-    wc.lpfnWndProc = simview_proc;              /* the Simulator panel's picture */
+    wc.lpfnWndProc = simview_proc;              /* the virtual kit's picture */
+    wc.style = CS_HREDRAW | CS_VREDRAW;         /* another size = another picture: paint all of it */
     wc.hIcon = NULL;
     wc.hIconSm = NULL;
     wc.hbrBackground = NULL;
     wc.lpszClassName = "KitSimView";
     RegisterClassExA(&wc);
+    wc.style = 0;
     wc.lpfnWndProc = simwin_proc;               /* Simulator > Separate window */
     wc.hIcon = LoadIconA(inst, MAKEINTRESOURCEA(IDI_APP));
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = "KitSimWin";
     RegisterClassExA(&wc);
     load_gdiplus();
-    kitsim_unload(&g_sim);
-    g_sim.panel.speed = 1.0;
+    g_sim.sound = kitsound_play;
+    kitsim_open(&g_sim);
 
     {   /* editor and simulator side by side: as wide as the screen allows */
         RECT wa;
@@ -1540,8 +1796,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     g_accel = CreateAcceleratorTableA(acc, sizeof acc / sizeof acc[0]);
 
     set_editor_text("", NULL, NULL, NULL); /* always start with an empty editor */
-    outf(KO_INFO, APP_NAME " " APP_VERSION " - write a program, press F7 to assemble, F5 to run it on the kit.");
-    outf(KO_INFO, "Kit: SELECT MODE switch = PC. If it does not answer, press RESET on the kit. Help: F1.");
+    outf(KO_INFO, APP_NAME " " APP_VERSION " - F7: assemble, F5: run on the kit,\n"
+         "F6: run on the virtual kit (right side), F8: step, F1: help.");
+    outf(KO_INFO, "Kit: SELECT MODE switch = PC. If it does not answer, press RESET on the kit.");
     fill_ports();
     set_busy_ui(0, NULL);
     if (__argc > 1) open_path(__argv[1]);
